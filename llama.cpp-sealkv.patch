@@ -1,0 +1,3348 @@
+diff --git a/docs/backend/SealKV.md b/docs/backend/SealKV.md
+new file mode 100644
+index 0000000..ccacc79
+--- /dev/null
++++ b/docs/backend/SealKV.md
+@@ -0,0 +1,42 @@
++# SealKV
++
++SealKV is an experimental inference cache for Vulkan, CUDA, Metal, and CPU. This port implements the [SealKV paper](https://arxiv.org/abs/2612.02036) with a 128-token BF16 prefix, a BF16 ring that retains 240 to 255 recent tokens during decode, and a compressed middle. Select the K and V payload widths with `LLAMA_SEAL_KV=4:4`, `4:2`, or `2:2`. Use `0` or unset the variable to select the regular cache.
++
++## Build and run
++
++```sh
++cmake -S . -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
++cmake --build build --config Release --target llama-cli llama-bench test-backend-ops
++LLAMA_SEAL_KV=4:2 ./build/bin/llama-cli -m model.gguf -ngl 99 -c 8192 -ub 128 --no-context-shift
++```
++
++Configure with `-DGGML_CUDA=ON` for NVIDIA CUDA or `-DGGML_METAL=ON` for Metal on Apple7-class and newer Apple GPUs. In PowerShell, set `$env:LLAMA_SEAL_KV = '4:2'` before launching the executable. Use `-ngl 0` for CPU-only inference. With `--no-kv-offload`, the cache and SealKV attention run on the CPU while model layers can still be offloaded.
++
++SealKV currently accepts causal Llama and Qwen3 models with 64- or 128-channel K and V heads. Use one sequence, sequence ID 0, with contiguous positions and the default `-ctk f16 -ctv f16` arguments. SealKV supplies its own BF16 and packed storage. It caps the microbatch at 256 tokens and reserves that many extra dense ring slots at most, so a prefill write can run alongside sealing. Keep the same model, SealKV mode, context size, and microbatch size when restoring state. Context shifting, sequence sharing, and batched serving require a different cache.
++
++## Codec and kernels
++
++Each aligned group of 16 rows shares an INT4 channel-mean record. The encoder applies a balanced signed Hadamard rotation, subtracts the reconstructed mean, and stores BF16 residual scales and circular L=10 CPTC codes. The codebook is reconstructed from the paper's constants. This port chooses the tail-biting boundary with short forward and backward searches around the wrap point, then runs a full closed Viterbi search.
++
++The cache groups layers by device, head shape, and payload width. A graph prologue encodes the rows leaving the ring in each batch. Each attention layer then appends its current rows. Vulkan, CUDA, and Metal rotate Q, reconstruct packed K and V inside attention, and apply the shared INT4 mean corrections per block. Split softmax statistics keep long sequences parallel. CPU implements the same storage and attention math.
++
++## Verify
++
++```sh
++./build/bin/test-backend-ops test -b Vulkan0 -o 'SEAL_KV_STORE,SEAL_KV_ATTN'
++LLAMA_SEAL_KV=0   ./build/bin/llama-bench -m model.gguf -ngl 99 -fa 1 -p 0 -n 32 -d 2049 -ub 128 -t 8 -r 2 --no-warmup
++LLAMA_SEAL_KV=2:2 ./build/bin/llama-bench -m model.gguf -ngl 99 -fa 1 -p 0 -n 32 -d 2049 -ub 128 -t 8 -r 2 --no-warmup
++```
++
++Use `-b CUDA0` or `-b MTL0` to run the same codec and attention cases on those backends. CUDA compiled on Windows for SM 86. CUDA and Metal GPU execution require separate validation.
++
++On an Intel Arc 140T with Qwen3-0.6B Q4_K_M, two runs of 32-token generation after a 2,049-token prefix gave the following results. The allocated context was 2,304 tokens. All SealKV settings reduced KV memory and decoded more slowly than F16 on this device.
++
++| Cache | KV buffer (MiB) | Per-layer sealing (tokens/s) | Batched sealing (tokens/s) |
++| --- | ---: | ---: | ---: |
++| F16 | 252.00 | 55.98 | 61.60 |
++| K4V4 | 115.76 | 30.15 | 37.66 |
++| K4V2 | 102.53 | 27.95 | 33.66 |
++| K2V2 | 89.29 | 31.05 | 37.69 |
++
++In a separate Vulkan profile, the K2V2 encode and append kernels fell from 10.38 ms to 2.17 ms total per decode step. Batched sealing used one encode dispatch across 56 K and V cache entries for this model.
+diff --git a/docs/ops.md b/docs/ops.md
+index b5c8044..1beb6fc 100644
+--- a/docs/ops.md
++++ b/docs/ops.md
+@@ -107,6 +107,9 @@ Legend:
+ |                        RWKV_WKV6 | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ |
+ |                        RWKV_WKV7 | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ |
+ |                            SCALE | ❌ | 🟡 | ✅ | ✅ | ✅ | ❌ | 🟡 | ✅ | 🟡 | 🟡 | ✅ | ✅ | ✅ | ❌ | ❌ |
++|                    SEAL_KV_ATTN | ❌ | ❌ | 🟡 | 🟡 | ❌ | ❌ | ❌ | 🟡 | ❌ | ❌ | ❌ | 🟡 | ❌ | ❌ | ❌ |
++|                  SEAL_KV_ENCODE | ❌ | ❌ | 🟡 | 🟡 | ❌ | ❌ | ❌ | 🟡 | ❌ | ❌ | ❌ | 🟡 | ❌ | ❌ | ❌ |
++|                   SEAL_KV_STORE | ❌ | ❌ | 🟡 | 🟡 | ❌ | ❌ | ❌ | 🟡 | ❌ | ❌ | ❌ | 🟡 | ❌ | ❌ | ❌ |
+ |                              SET | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | 🟡 | ✅ | ✅ | ❌ | ❌ |
+ |                         SET_ROWS | ❌ | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | ❌ | 🟡 | 🟡 | 🟡 | 🟡 | ❌ | ❌ |
+ |                              SGN | ❌ | ✅ | ✅ | 🟡 | 🟡 | ❌ | 🟡 | ✅ | ✅ | 🟡 | ✅ | ✅ | ✅ | ❌ | ❌ |
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index a223d69..5df5f78 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -435,6 +435,9 @@ extern "C" {
+ 
+         GGML_OP_SIGMOID_BACK,
+ 
++        GGML_OP_SEAL_KV_STORE,
++        GGML_OP_SEAL_KV_ATTN,
++        GGML_OP_SEAL_KV_ENCODE,
+         GGML_OP_COUNT,
+     };
+ 
+@@ -2284,6 +2287,25 @@ extern "C" {
+             float                 max_bias,
+             float                 logit_softcap);
+ 
++    // Experimental single-stream SealKV. Cache records are opaque I32 storage.
++    // x and q are [head_dim, heads, tokens]. Positions are contiguous absolute
++    // indices in [0, capacity). Use a ring of 256 + batch rows and extent >= max(position) + 1.
++    GGML_API struct ggml_tensor * ggml_seal_kv_cache(
++            struct ggml_context * ctx, int64_t dim, int64_t heads, int64_t capacity, int32_t batch, int32_t bits);
++
++    GGML_API struct ggml_tensor * ggml_seal_kv_store(
++            struct ggml_context * ctx, struct ggml_tensor * cache, struct ggml_tensor * x,
++            struct ggml_tensor * positions, int32_t ring, int32_t bits);
++
++    // Encode the rows leaving the BF16 ring in each cache entry (dimension 1).
++    GGML_API struct ggml_tensor * ggml_seal_kv_encode(
++            struct ggml_context * ctx, struct ggml_tensor * cache, struct ggml_tensor * positions,
++            int32_t dim, int32_t heads, int32_t ring, int32_t bits);
++
++    GGML_API struct ggml_tensor * ggml_seal_kv_attn(
++            struct ggml_context * ctx, struct ggml_tensor * q, struct ggml_tensor * k, struct ggml_tensor * v,
++            struct ggml_tensor * positions, int32_t extent, float scale);
++
+     // same as ggml_flash_attn_ext, but each q slice attends to its own list of K/V rows
+     // q:       [n_embd_k, n_batch, n_head,    ne3]
+     // k:       [n_embd_k, n_rows,  n_head_kv, 1  ] shared by all q slices
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 172789b..6e95655 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -56,6 +56,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+         ggml-cpu/vec.cpp
+         ggml-cpu/ops.h
+         ggml-cpu/ops.cpp
++        ggml-cpu/seal-kv.cpp
+         )
+ 
+     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 56943f0..20717ee 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2184,6 +2184,18 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_flash_attn_ext(params, tensor);
+             } break;
++        case GGML_OP_SEAL_KV_STORE:
++            {
++                ggml_compute_forward_seal_kv_store(params, tensor);
++            } break;
++        case GGML_OP_SEAL_KV_ENCODE:
++            {
++                ggml_compute_forward_seal_kv_encode(params, tensor);
++            } break;
++        case GGML_OP_SEAL_KV_ATTN:
++            {
++                ggml_compute_forward_seal_kv_attn(params, tensor);
++            } break;
+         case GGML_OP_FLASH_ATTN_BACK:
+             {
+                 int32_t t = ggml_get_op_params_i32(tensor, 0);
+@@ -2582,6 +2594,9 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_ARGSORT:
+         case GGML_OP_TOP_K:
+         case GGML_OP_FLASH_ATTN_EXT:
++        case GGML_OP_SEAL_KV_STORE:
++        case GGML_OP_SEAL_KV_ENCODE:
++        case GGML_OP_SEAL_KV_ATTN:
+         case GGML_OP_FLASH_ATTN_BACK:
+         case GGML_OP_SSM_CONV:
+         case GGML_OP_SSM_SCAN:
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 22017df..08916df 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -27,6 +27,9 @@ extern "C" {
+ #endif
+ 
+ void ggml_compute_forward_dup(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_seal_kv_store(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_seal_kv_encode(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_seal_kv_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_add(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_add_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_add1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cpu/seal-kv.cpp b/ggml/src/ggml-cpu/seal-kv.cpp
+new file mode 100644
+index 0000000..c12c8f4
+--- /dev/null
++++ b/ggml/src/ggml-cpu/seal-kv.cpp
+@@ -0,0 +1,355 @@
++#include "ggml-cpu-impl.h"
++#include "ggml-impl.h"
++#include "ggml-seal-kv.h"
++#include "ops.h"
++#include "simd-mappings.h"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++
++namespace {
++
++constexpr int max_dim = 128;
++constexpr int block = GGML_SEAL_KV_BLOCK;
++constexpr int prefix = GGML_SEAL_KV_PREFIX;
++
++constexpr float gaussian_cells[64] = {
++#include "ggml-seal-kv-codebook.inc"
++};
++
++struct codebook {
++    float values[1024];
++
++    codebook() {
++        for (uint32_t w = 0; w < 1024; ++w) {
++            const uint32_t h = (((231 * w) & 1023) >> 4) + (((312 * w) & 1023) >> 4);
++            values[w] = h < 64 ? -gaussian_cells[h] : gaussian_cells[126 - h];
++        }
++    }
++};
++
++const codebook book;
++
++float sign(int channel, int dim) {
++    uint32_t x = (channel & (dim / 2 - 1)) + 1;
++    x = (x ^ (x >> 16)) * 0x45d9f3bu;
++    x = (x ^ (x >> 16)) * 0x45d9f3bu;
++    return ((x ^ (x >> 16) ^ (channel / (dim / 2))) & 1) ? -1.0f : 1.0f;
++}
++
++void rotate(float * x, int dim, bool inverse) {
++    const float scale = dim == 64 ? 0.125f : 0.08838834764831845f;
++    if (inverse) {
++        for (int d = 0; d < dim; ++d) {
++            x[d] *= sign(d, dim);
++        }
++    }
++    for (int stride = 1; stride < dim; stride *= 2) {
++        for (int i = 0; i < dim; i += 2 * stride) {
++            for (int j = i; j < i + stride; ++j) {
++                const float a = x[j];
++                const float b = x[j + stride];
++                x[j] = a + b;
++                x[j + stride] = a - b;
++            }
++        }
++    }
++    for (int d = 0; d < dim; ++d) {
++        x[d] *= scale * (inverse ? 1.0f : sign(d, dim));
++    }
++}
++
++float sum_tree(float * x, int dim) {
++    for (int step = dim / 2; step > 0; step /= 2) {
++        for (int d = 0; d < step; ++d) {
++            x[d] += x[d+step];
++        }
++    }
++    return x[0];
++}
++
++float from_bf16(uint32_t x) {
++    return GGML_BF16_TO_FP32(ggml_bf16_t{uint16_t(x)});
++}
++
++uint32_t to_bf16(float x) {
++    return GGML_FP32_TO_BF16(x).bits;
++}
++
++const float * row(const ggml_tensor * x, int head, int token) {
++    return reinterpret_cast<const float *>(static_cast<const char *>(x->data) + head*x->nb[1] + token*x->nb[2]);
++}
++
++struct cache_view {
++    int dim;
++    int heads;
++    int ring;
++    int bits;
++
++    size_t dense(int pos, int head) const {
++        const size_t slot = pos < prefix ? pos : prefix + (pos - prefix) % ring;
++        return (slot * heads + head) * (dim / 2);
++    }
++
++    size_t sealed(int pos, int head) const {
++        return size_t(prefix + ring) * heads * (dim / 2) +
++               (size_t((pos - prefix) / block) * heads + head) * ggml_seal_kv_block_words(dim, bits);
++    }
++
++    int residual_words() const { return 1 + ggml_seal_kv_code_words(dim, bits); }
++};
++
++float dense_value(const uint32_t * row, int d) {
++    return from_bf16(row[d/2] >> (16 * (d % 2)));
++}
++
++float mean_value(const uint32_t * means, int d, float scale) {
++    const int q = (means[1 + d/8] >> (4 * (d % 8))) & 15;
++    return scale * (q - 8);
++}
++
++float residual_value(const uint32_t * row, int d, const cache_view & view) {
++    const int bit = d * view.bits;
++    const int word = bit / 32;
++    const int shift = bit % 32;
++    uint32_t w = row[1 + word] >> shift;
++    if (shift > 22) {
++        w |= row[1 + (word + 1) % (view.residual_words() - 1)] << (32 - shift);
++    }
++    return book.values[w & 1023];
++}
++
++template<int bits>
++void encode(const float * x, int dim, uint32_t * codes) {
++    constexpr int nstates = 1 << (10 - bits);
++    constexpr int alphabet = 1 << bits;
++    constexpr int mask = nstates - 1;
++    constexpr float inf = std::numeric_limits<float>::infinity();
++    float cost[nstates];
++    float next[nstates];
++    float entry[nstates];
++    uint8_t history[max_dim][nstates];
++    int boundary = 0;
++
++    // Pick a boundary from its two neighboring windows, then solve the closed path.
++    for (int pass = 0; pass < 3; ++pass) {
++        const bool close = pass == 2;
++        const bool reverse = pass == 1;
++        const int steps = close ? dim : GGML_SEAL_KV_BOUNDARY_STEPS;
++        for (int s = 0; s < nstates; ++s) {
++            cost[s] = !close || s == boundary ? 0.0f : inf;
++        }
++        for (int step = 0; step < steps; ++step) {
++            const int d = close ? step : reverse ? steps - 1 - step : dim - steps + step;
++            for (int s = 0; s < nstates; ++s) {
++                float best = inf;
++                int choice = 0;
++                for (int symbol = 0; symbol < alphabet; ++symbol) {
++                    const int w = reverse ? s + symbol * nstates : s * alphabet + symbol;
++                    const int neighbor = reverse ? w >> bits : w & mask;
++                    const float diff = x[d] - book.values[w];
++                    const float error = cost[neighbor] + diff * diff;
++                    if (error < best) {
++                        choice = symbol;
++                        best = error;
++                    }
++                }
++                next[s] = best;
++                if (close) {
++                    history[d][s] = uint8_t(choice);
++                }
++            }
++            std::copy_n(next, nstates, cost);
++        }
++        if (pass == 0) {
++            std::copy_n(cost, nstates, entry);
++        } else if (reverse) {
++            for (int s = 0; s < nstates; ++s) {
++                cost[s] += entry[s];
++            }
++            boundary = int(std::min_element(cost, cost + nstates) - cost);
++        }
++    }
++    std::fill_n(codes, ggml_seal_kv_code_words(dim, bits), 0);
++    int state = boundary;
++    for (int d = dim - 1; d >= 0; --d) {
++        const uint32_t symbol = history[d][state];
++        codes[d * bits / 32] |= symbol << (d * bits % 32);
++        state = ((state << bits) | symbol) & mask;
++    }
++}
++
++void seal(uint32_t * cache, const cache_view & view, int pos, int head) {
++    const int first = pos - (pos - prefix) % block;
++    uint32_t * record = cache + view.sealed(pos, head);
++    float residual[max_dim];
++    float peak = 0.0f;
++    for (int d = 0; d < view.dim; ++d) {
++        float sum = 0.0f;
++        for (int i = first; i < first + block; ++i) {
++            sum += dense_value(cache + view.dense(i, head), d);
++        }
++        residual[d] = sum / block;
++        peak = std::max(peak, std::abs(residual[d]));
++    }
++
++    const uint32_t mean_scale = to_bf16(peak / 7.0f);
++    const float scale = from_bf16(mean_scale);
++    const uint32_t * dense = cache + view.dense(pos, head);
++    for (int d = 0; d < view.dim; d += 8) {
++        uint32_t packed = 0;
++        for (int j = 0; j < 8; ++j) {
++            const int q = int(std::clamp(std::nearbyint(residual[d+j] / std::max(scale, 1e-30f)), -8.0f, 7.0f));
++            packed |= uint32_t(q + 8) << (4 * j);
++            const float e = dense_value(dense, d+j) - q * scale;
++            residual[d+j] = e;
++        }
++        if (pos == first) {
++            record[1 + d/8] = packed;
++        }
++    }
++    if (pos == first) {
++        record[0] = mean_scale;
++    }
++    float stats[max_dim];
++    std::copy_n(residual, view.dim, stats);
++    const float mean = sum_tree(stats, view.dim) / view.dim;
++    for (int d = 0; d < view.dim; ++d) {
++        const float centered = residual[d] - mean;
++        stats[d] = centered * centered;
++    }
++    const float stddev = std::sqrt(std::max(sum_tree(stats, view.dim) / view.dim, 1e-24f));
++    uint32_t * encoded = record + ggml_seal_kv_mean_words(view.dim) + (pos - first) * view.residual_words();
++    encoded[0] = to_bf16(stddev * 0.5f);
++    for (int d = 0; d < view.dim; ++d) {
++        residual[d] = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(std::clamp(residual[d] * (2.0f / stddev), -65504.0f, 65504.0f)));
++    }
++    if (view.bits == 4) {
++        encode<4>(residual, view.dim, encoded + 1);
++    } else {
++        encode<2>(residual, view.dim, encoded + 1);
++    }
++}
++
++} // namespace
++
++void ggml_compute_forward_seal_kv_store(const ggml_compute_params * params, ggml_tensor * dst) {
++    const ggml_tensor * x = dst->src[0];
++    const int * positions = static_cast<const int *>(dst->src[1]->data);
++    const int dim = int(x->ne[0]);
++    const int heads = int(x->ne[1]);
++    const cache_view view{dim, heads, ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1)};
++    auto * cache = static_cast<uint32_t *>(dst->data);
++    for (int i = params->ith; i < x->ne[2] * heads; i += params->nth) {
++        const int token = i / heads;
++        const int head = i % heads;
++        float values[max_dim];
++        std::copy_n(row(x, head, token), dim, values);
++        rotate(values, dim, false);
++        uint32_t * dense = cache + view.dense(positions[token], head);
++        for (int d = 0; d < dim; d += 2) {
++            dense[d/2] = to_bf16(values[d]) | (to_bf16(values[d+1]) << 16);
++        }
++    }
++}
++
++void ggml_compute_forward_seal_kv_encode(const ggml_compute_params * params, ggml_tensor * dst) {
++    const ggml_tensor * positions = dst->src[0];
++    const auto * indices = static_cast<const int32_t *>(positions->data);
++    const int tokens = int(positions->ne[0]);
++    if (indices[tokens - 1] < prefix + GGML_SEAL_KV_LAG) {
++        return;
++    }
++    const cache_view view{ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1),
++        ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 3)};
++    const int rows = tokens * view.heads;
++    const int record_words = ggml_seal_kv_block_words(view.dim, view.bits);
++    auto * cache = static_cast<uint32_t *>(dst->data);
++    for (int64_t i = params->ith; i < dst->ne[1] * rows; i += params->nth) {
++        const int pos = indices[i % rows / view.heads] - GGML_SEAL_KV_LAG;
++        const int head = i % view.heads;
++        if (pos >= prefix && view.sealed(pos, head) + record_words <= uint64_t(dst->ne[0])) {
++            seal(cache + (i / rows) * (dst->nb[1] / sizeof(uint32_t)), view, pos, head);
++        }
++    }
++}
++
++void ggml_compute_forward_seal_kv_attn(const ggml_compute_params * params, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const auto * k = static_cast<const uint32_t *>(dst->src[1]->data);
++    const auto * v = static_cast<const uint32_t *>(dst->src[2]->data);
++    const auto * positions = static_cast<const int *>(dst->src[3]->data);
++    const int dim = int(q->ne[0]);
++    const int nq = int(q->ne[1]);
++    const int ring = ggml_get_op_params_i32(dst, 1);
++    const int heads = ggml_get_op_params_i32(dst, 4);
++    const cache_view kv{dim, heads, ring, ggml_get_op_params_i32(dst, 2)};
++    const cache_view vv{dim, heads, ring, ggml_get_op_params_i32(dst, 3)};
++    const float scale = ggml_get_op_params_f32(dst, 5);
++    for (int i = params->ith; i < q->ne[2] * nq; i += params->nth) {
++        const int token = i / nq;
++        const int head = i % nq;
++        const int kv_head = head / (nq / heads);
++        const int end = positions[token] + 1;
++        const int boundary = ggml_seal_kv_boundary(end);
++        float query[max_dim];
++        float accum[max_dim] = {};
++        std::copy_n(row(q, head, token), dim, query);
++        rotate(query, dim, false);
++        float max_score = -std::numeric_limits<float>::infinity();
++        float sum = 0.0f;
++        for (int pos = 0; pos < end; pos += block) {
++            const bool sealed = pos >= prefix && pos < boundary;
++            const uint32_t * km = sealed ? k + kv.sealed(pos, kv_head) : nullptr;
++            const uint32_t * vm = sealed ? v + vv.sealed(pos, kv_head) : nullptr;
++            float k_mean_score = 0.0f;
++            if (sealed) {
++                const float ms = from_bf16(km[0]);
++                for (int d = 0; d < dim; ++d) {
++                    k_mean_score += query[d] * mean_value(km, d, ms);
++                }
++            }
++            const int count = std::min(block, end - pos);
++            float scores[block];
++            float new_max = max_score;
++            for (int j = 0; j < count; ++j) {
++                const uint32_t * kr = sealed ? km + ggml_seal_kv_mean_words(dim) + j*kv.residual_words() : k + kv.dense(pos+j, kv_head);
++                float score = 0.0f;
++                for (int d = 0; d < dim; ++d) {
++                    score += query[d] * (sealed ? residual_value(kr, d, kv) : dense_value(kr, d));
++                }
++                scores[j] = scale * (sealed ? score * from_bf16(kr[0]) + k_mean_score : score);
++                new_max = std::max(new_max, scores[j]);
++            }
++            const float rescale = std::exp(max_score - new_max);
++            max_score = new_max;
++            for (int d = 0; d < dim; ++d) {
++                accum[d] *= rescale;
++            }
++            float block_weight = 0.0f;
++            for (int j = 0; j < count; ++j) {
++                const uint32_t * vr = sealed ? vm + ggml_seal_kv_mean_words(dim) + j*vv.residual_words() : v + vv.dense(pos+j, kv_head);
++                float weight = std::exp(scores[j] - max_score);
++                block_weight += weight;
++                weight *= sealed ? from_bf16(vr[0]) : 1.0f;
++                for (int d = 0; d < dim; ++d) {
++                    const float value = sealed ? residual_value(vr, d, vv) : dense_value(vr, d);
++                    accum[d] += weight * value;
++                }
++            }
++            sum = sum * rescale + block_weight;
++            if (sealed) {
++                const float ms = from_bf16(vm[0]);
++                for (int d = 0; d < dim; ++d) {
++                    accum[d] += block_weight * mean_value(vm, d, ms);
++                }
++            }
++        }
++        rotate(accum, dim, true);
++        float * out = static_cast<float *>(dst->data) + size_t(i) * dim;
++        for (int d = 0; d < dim; ++d) {
++            out[d] = accum[d] / sum;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 01c07a3..da7ad37 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -66,6 +66,7 @@
+ #include "ggml-cuda/dsv4-hc.cuh"
+ #include "ggml-cuda/set.cuh"
+ #include "ggml-cuda/set-rows.cuh"
++#include "ggml-cuda/seal-kv.cuh"
+ #include "ggml-cuda/pad_reflect_1d.cuh"
+ #include "ggml-cuda/solve_tri.cuh"
+ #include "ggml-cuda/tri.cuh"
+@@ -2890,6 +2891,17 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_FLASH_ATTN_EXT:
+             ggml_cuda_flash_attn_ext(ctx, dst);
+             break;
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        case GGML_OP_SEAL_KV_STORE:
++            ggml_cuda_op_seal_kv_store(ctx, dst);
++            break;
++        case GGML_OP_SEAL_KV_ENCODE:
++            ggml_cuda_op_seal_kv_encode(ctx, dst);
++            break;
++        case GGML_OP_SEAL_KV_ATTN:
++            ggml_cuda_op_seal_kv_attn(ctx, dst);
++            break;
++#endif
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+             ggml_cuda_cross_entropy_loss(ctx, dst);
+             break;
+@@ -4665,6 +4677,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_FLASH_ATTN_EXT:
+             // Q is read as F32 (a BF16 Q is not supported yet)
+             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        case GGML_OP_SEAL_KV_STORE:
++        case GGML_OP_SEAL_KV_ENCODE:
++        case GGML_OP_SEAL_KV_ATTN:
++            return true;
++#endif
+         case GGML_OP_FILL:
+         case GGML_OP_CUMSUM:
+         case GGML_OP_TRI:
+diff --git a/ggml/src/ggml-cuda/seal-kv.cu b/ggml/src/ggml-cuda/seal-kv.cu
+new file mode 100644
+index 0000000..d38dfe2
+--- /dev/null
++++ b/ggml/src/ggml-cuda/seal-kv.cu
+@@ -0,0 +1,92 @@
++#include "seal-kv.cuh"
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "ggml-seal-kv-gpu.h"
++
++namespace {
++
++using namespace seal_kv_gpu;
++
++__global__ void store_kernel(seal_kv_store_args p, const float * x, const int * positions, unsigned * cache) {
++    __shared__ float features[threads];
++    store(p, x, positions, cache, features, blockIdx.x, blockIdx.y, threadIdx.x);
++}
++
++template<unsigned Bits>
++__global__ void encode_kernel(seal_kv_encode_args p, const int * positions, unsigned * cache) {
++    __shared__ encode_work<Bits> work;
++    encode<Bits>(p, positions, cache, work, blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x);
++}
++
++template<unsigned Dim, unsigned KBits, unsigned VBits>
++__global__ void attention_kernel(seal_kv_attn_args p, const float * q, const unsigned * k, const unsigned * v,
++        const int * positions, float * dst, float * split) {
++    __shared__ attn_work<Dim> work;
++    attention<Dim,KBits,VBits>(p, q, k, v, positions, dst, split, work, blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x);
++}
++
++__global__ void merge_kernel(seal_kv_merge_args p, const float * split, float * dst) {
++    __shared__ merge_work work;
++    merge(p, split, dst, work, blockIdx.x, threadIdx.x);
++}
++
++template<unsigned Dim>
++void launch_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst, seal_kv_attn_args p, float * split) {
++    const unsigned kb = ggml_get_op_params_i32(dst, 2);
++    const unsigned vb = ggml_get_op_params_i32(dst, 3);
++    const dim3 grid(p.q_heads, unsigned(dst->ne[2]), p.splits);
++    auto kernel = kb == 2 ? attention_kernel<Dim,2,2> : vb == 2 ? attention_kernel<Dim,4,2> : attention_kernel<Dim,4,4>;
++    kernel<<<grid, threads, 0, ctx.stream()>>>(p, static_cast<const float *>(dst->src[0]->data),
++            static_cast<const unsigned *>(dst->src[1]->data), static_cast<const unsigned *>(dst->src[2]->data),
++            static_cast<const int *>(dst->src[3]->data), static_cast<float *>(dst->data), split);
++}
++
++} // namespace
++
++void ggml_cuda_op_seal_kv_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const auto * x = dst->src[0];
++    const seal_kv_store_args p{unsigned(x->ne[0]), unsigned(x->ne[1]), unsigned(ggml_get_op_params_i32(dst, 0)),
++        unsigned(x->nb[1]/sizeof(float)), unsigned(x->nb[2]/sizeof(float))};
++    const dim3 grid(unsigned(x->ne[2]), p.heads);
++    store_kernel<<<grid, seal_kv_gpu::threads, 0, ctx.stream()>>>(p, static_cast<const float *>(x->data),
++            static_cast<const int *>(dst->src[1]->data), static_cast<unsigned *>(dst->data));
++}
++
++void ggml_cuda_op_seal_kv_encode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const auto * positions = dst->src[0];
++    const seal_kv_encode_args p{unsigned(ggml_get_op_params_i32(dst, 0)), unsigned(ggml_get_op_params_i32(dst, 1)),
++        unsigned(ggml_get_op_params_i32(dst, 2)), unsigned(dst->ne[0]), unsigned(dst->nb[1]/sizeof(unsigned))};
++    const dim3 grid(unsigned(positions->ne[0]), p.heads, unsigned(dst->ne[1]));
++    const auto * pos = static_cast<const int *>(positions->data);
++    auto * cache = static_cast<unsigned *>(dst->data);
++    if (ggml_get_op_params_i32(dst, 3) == 4) {
++        encode_kernel<4><<<grid, seal_kv_gpu::threads, 0, ctx.stream()>>>(p, pos, cache);
++    } else {
++        encode_kernel<2><<<grid, seal_kv_gpu::threads, 0, ctx.stream()>>>(p, pos, cache);
++    }
++}
++
++void ggml_cuda_op_seal_kv_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const auto * q = dst->src[0];
++    const unsigned dim = q->ne[0];
++    const unsigned tokens = q->ne[2];
++    const auto plan = seal_kv_split_plan(ggml_get_op_params_i32(dst, 0), tokens);
++    const seal_kv_attn_args p{unsigned(q->ne[1]), unsigned(ggml_get_op_params_i32(dst, 4)),
++        unsigned(ggml_get_op_params_i32(dst, 1)), unsigned(q->nb[1]/sizeof(float)), unsigned(q->nb[2]/sizeof(float)),
++        plan.count, plan.chunk, ggml_get_op_params_f32(dst, 5)};
++    const unsigned rows = tokens*p.q_heads;
++    ggml_cuda_pool_alloc<float> split(ctx.pool());
++    if (plan.count > 1) {
++        split.alloc(size_t(rows) * plan.count * (dim+2));
++    }
++    if (dim == 128) {
++        launch_attention<128>(ctx, dst, p, split.get());
++    } else {
++        launch_attention<64>(ctx, dst, p, split.get());
++    }
++    if (plan.count > 1) {
++        merge_kernel<<<rows, seal_kv_gpu::threads, 0, ctx.stream()>>>({dim, plan.count}, split.get(),
++                static_cast<float *>(dst->data));
++    }
++}
++#endif
+diff --git a/ggml/src/ggml-cuda/seal-kv.cuh b/ggml/src/ggml-cuda/seal-kv.cuh
+new file mode 100644
+index 0000000..10f9fb5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/seal-kv.cuh
+@@ -0,0 +1,9 @@
++#pragma once
++
++#include "common.cuh"
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++void ggml_cuda_op_seal_kv_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++void ggml_cuda_op_seal_kv_encode(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++void ggml_cuda_op_seal_kv_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++#endif
+diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
+index 0ecc07c..850b61f 100644
+--- a/ggml/src/ggml-metal/CMakeLists.txt
++++ b/ggml/src/ggml-metal/CMakeLists.txt
+@@ -36,6 +36,11 @@ set(METALLIB_KERNELS_FA_SHARED
+     ${METALLIB_KERNELS_FA_VEC_COMMON}
+ )
+ 
++set(METALLIB_SEAL_KV_GPU "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-seal-kv-gpu.h")
++set(METALLIB_SEAL_KV_LAYOUT "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-seal-kv.h")
++set(METALLIB_SEAL_KV_CODEBOOK "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-seal-kv-codebook.inc")
++set(METALLIB_SEAL_KV_SHARED ${METALLIB_SEAL_KV_GPU} ${METALLIB_SEAL_KV_LAYOUT} ${METALLIB_SEAL_KV_CODEBOOK})
++
+ set(METALLIB_KERNEL_SOURCES
+     kernels/fa_aux.metal
+     kernels/fa_f16.metal
+@@ -74,6 +79,7 @@ set(METALLIB_KERNEL_SOURCES
+     kernels/argsort.metal
+     kernels/pool.metal
+     kernels/misc.metal
++    kernels/seal_kv.metal
+ )
+ 
+ if (GGML_METAL_EMBED_LIBRARY)
+@@ -123,7 +129,10 @@ if (GGML_METAL_EMBED_LIBRARY)
+             # Step 3: inline ggml-common.h (replacing __embed_ggml-common.h__ sentinel)
+             COMMAND sed -e "/__embed_ggml-common.h__/r ${METALLIB_COMMON}" -e "/__embed_ggml-common.h__/d" < "${EMBED}.tmp2" > "${EMBED}.tmp3"
+             # Step 4: inline ggml-metal-impl.h
+-            COMMAND sed -e "/\#include \"ggml-metal-impl.h\"/r ${METALLIB_IMPL}" -e "/\#include \"ggml-metal-impl.h\"/d" < "${EMBED}.tmp3" > "${EMBED}"
++            COMMAND sed -e "/\#include \"ggml-metal-impl.h\"/r ${METALLIB_IMPL}" -e "/\#include \"ggml-metal-impl.h\"/d"
++                        -e "/\#include \"ggml-seal-kv-gpu.h\"/r ${METALLIB_SEAL_KV_GPU}" -e "/\#include \"ggml-seal-kv-gpu.h\"/d" < "${EMBED}.tmp3" > "${EMBED}.tmp4"
++            COMMAND sed -e "/\#include \"ggml-seal-kv.h\"/r ${METALLIB_SEAL_KV_LAYOUT}" -e "/\#include \"ggml-seal-kv.h\"/d"
++                        -e "/\#include \"ggml-seal-kv-codebook.inc\"/r ${METALLIB_SEAL_KV_CODEBOOK}" -e "/\#include \"ggml-seal-kv-codebook.inc\"/d" < "${EMBED}.tmp4" > "${EMBED}"
+             # Step 5: emit an asm chunk with kind-specific start/end symbols
+             #   note: '-' is illegal in C symbols, so we use kind_sym; the macOS
+             #   section name is limited to 16 chars so we keep it shared
+@@ -134,7 +143,7 @@ if (GGML_METAL_EMBED_LIBRARY)
+             COMMAND echo .incbin "\"${EMBED}\""                                  >> "${ASM}"
+             COMMAND echo ".globl _ggml_metallib_${kind_sym}_end"                 >> "${ASM}"
+             COMMAND echo "_ggml_metallib_${kind_sym}_end:"                       >> "${ASM}"
+-            DEPENDS ${HEADERS_FOR_SRC} ../ggml-common.h ggml-metal-impl.h
++            DEPENDS ${HEADERS_FOR_SRC} ../ggml-common.h ggml-metal-impl.h ${METALLIB_SEAL_KV_SHARED}
+                     kernels/${kind}.metal
+             COMMENT "Generate embedded Metal library for ${kind}"
+             VERBATIM
+@@ -148,6 +157,10 @@ else()
+     # copy header files to bin directory
+     configure_file(../ggml-common.h  ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-common.h     COPYONLY)
+     configure_file(ggml-metal-impl.h ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-metal-impl.h COPYONLY)
++    foreach(hdr ${METALLIB_SEAL_KV_SHARED})
++        get_filename_component(hdr_name ${hdr} NAME)
++        configure_file(${hdr} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${hdr_name} COPYONLY)
++    endforeach()
+ 
+     file(MAKE_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels")
+     configure_file(kernels/common.h     ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels/common.h     COPYONLY)
+@@ -214,7 +227,7 @@ else()
+         add_custom_command(
+             OUTPUT ${AIR}
+             COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS} -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${src} -o ${AIR}
+-            DEPENDS ${src} ${METALLIB_KERNELS_FA_SHARED} kernels/common.h kernels/dequantize.h kernels/quantize.h ${METALLIB_COMMON} ggml-metal-impl.h
++            DEPENDS ${src} ${METALLIB_KERNELS_FA_SHARED} kernels/common.h kernels/dequantize.h kernels/quantize.h ${METALLIB_COMMON} ggml-metal-impl.h ${METALLIB_SEAL_KV_SHARED}
+             COMMENT "Compiling ${src}"
+             VERBATIM
+         )
+@@ -278,7 +291,7 @@ if (NOT GGML_METAL_EMBED_LIBRARY)
+     )
+ 
+     install(
+-        FILES ${METALLIB_FILES}
++        FILES ${METALLIB_FILES} ${METALLIB_SEAL_KV_SHARED}
+         DESTINATION ${CMAKE_INSTALL_BINDIR}
+     )
+ endif()
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 3db087e..ffc619a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -149,7 +149,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
+     X(UPSCALE,         upscale)        \
+     X(ARGSORT,         argsort)        \
+     X(POOL,            pool)           \
+-    X(MISC,            misc)
++    X(MISC,            misc)           \
++    X(SEAL_KV,         seal_kv)
+ 
+ enum ggml_metal_lib_kind {
+ #define X(e, s) GGML_METAL_LIB_##e,
+@@ -1587,6 +1588,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+     }
+ 
+     switch (op->op) {
++        case GGML_OP_SEAL_KV_STORE:
++        case GGML_OP_SEAL_KV_ENCODE:
++        case GGML_OP_SEAL_KV_ATTN:
++            return has_simdgroup_reduction;
+         case GGML_OP_SCALE:
+             return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
+         case GGML_OP_FILL:
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index ed4a52f..d1b9d81 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -9,6 +9,7 @@
+ #include "ggml-metal-device.h"
+ #include "ggml-metal-fusion.h"
+ #include "ggml-metal-tuning.h"
++#include "ggml-seal-kv-gpu.h"
+ 
+ #include <cassert>
+ #include <algorithm>
+@@ -184,6 +185,83 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
+     return ggml_mem_ranges_add(ctx->mem_ranges, node);
+ }
+ 
++static ggml_metal_pipeline_with_params ggml_metal_seal_kv_pipeline(ggml_metal_op_t ctx, const char * name) {
++    auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
++    if (!pipeline.pipeline) {
++        pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
++    }
++    GGML_ASSERT(pipeline.pipeline);
++    return pipeline;
++}
++
++size_t ggml_metal_op_seal_kv_extra(const ggml_tensor * op) {
++    const auto plan = seal_kv_split_plan(ggml_get_op_params_i32(op, 0), op->ne[2]);
++    return plan.count > 1 ? sizeof(float) * size_t(op->ne[1]) * op->ne[2] * plan.count * (op->ne[0]+2) : 0;
++}
++
++static void ggml_metal_op_seal_kv_store(ggml_metal_op_t ctx, ggml_tensor * dst) {
++    const auto * x = dst->src[0];
++    seal_kv_store_args args{unsigned(x->ne[0]), unsigned(x->ne[1]), unsigned(ggml_get_op_params_i32(dst, 0)),
++        unsigned(x->nb[1]/sizeof(float)), unsigned(x->nb[2]/sizeof(float))};
++    auto enc = ctx->enc;
++    ggml_metal_encoder_set_pipeline(enc, ggml_metal_seal_kv_pipeline(ctx, "kernel_seal_kv_store"));
++    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x), 1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(dst->src[1]), 2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(dst), 3);
++    ggml_metal_encoder_dispatch_threadgroups(enc, int(x->ne[2]), args.heads, 1, 128, 1, 1);
++}
++
++static void ggml_metal_op_seal_kv_encode(ggml_metal_op_t ctx, ggml_tensor * dst) {
++    const auto * pos = dst->src[0];
++    seal_kv_encode_args args{unsigned(ggml_get_op_params_i32(dst, 0)), unsigned(ggml_get_op_params_i32(dst, 1)),
++        unsigned(ggml_get_op_params_i32(dst, 2)), unsigned(dst->ne[0]), unsigned(dst->nb[1]/sizeof(uint32_t))};
++    const char * name = ggml_get_op_params_i32(dst, 3) == 4 ? "kernel_seal_kv_encode_4" : "kernel_seal_kv_encode_2";
++    auto enc = ctx->enc;
++    ggml_metal_encoder_set_pipeline(enc, ggml_metal_seal_kv_pipeline(ctx, name));
++    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pos), 1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(dst), 2);
++    ggml_metal_encoder_dispatch_threadgroups(enc, int(pos->ne[0]), args.heads, int(dst->ne[1]), 128, 1, 1);
++}
++
++static void ggml_metal_op_seal_kv_attn(ggml_metal_op_t ctx, ggml_tensor * dst) {
++    const auto * q = dst->src[0];
++    const unsigned dim = q->ne[0];
++    const unsigned tokens = q->ne[2];
++    const auto plan = seal_kv_split_plan(ggml_get_op_params_i32(dst, 0), tokens);
++    seal_kv_attn_args args{unsigned(q->ne[1]), unsigned(ggml_get_op_params_i32(dst, 4)),
++        unsigned(ggml_get_op_params_i32(dst, 1)), unsigned(q->nb[1]/sizeof(float)), unsigned(q->nb[2]/sizeof(float)),
++        plan.count, plan.chunk, ggml_get_op_params_f32(dst, 5)};
++    char name[64];
++    snprintf(name, sizeof(name), "kernel_seal_kv_attn_%u_%d_%d", dim,
++            ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 3));
++    const auto out = ggml_metal_get_buffer_id(dst);
++    auto partial = out;
++    if (plan.count > 1) {
++        partial.offs += ggml_nbytes(dst);
++    }
++    auto enc = ctx->enc;
++    ggml_metal_encoder_set_pipeline(enc, ggml_metal_seal_kv_pipeline(ctx, name));
++    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q), 1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(dst->src[1]), 2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(dst->src[2]), 3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(dst->src[3]), 4);
++    ggml_metal_encoder_set_buffer(enc, out, 5);
++    ggml_metal_encoder_set_buffer(enc, partial, 6);
++    ggml_metal_encoder_dispatch_threadgroups(enc, args.q_heads, tokens, plan.count, 128, 1, 1);
++    if (plan.count > 1) {
++        ggml_metal_op_concurrency_reset(ctx);
++        seal_kv_merge_args merge{dim, plan.count};
++        ggml_metal_encoder_set_pipeline(enc, ggml_metal_seal_kv_pipeline(ctx, "kernel_seal_kv_merge"));
++        ggml_metal_encoder_set_bytes(enc, &merge, sizeof(merge), 0);
++        ggml_metal_encoder_set_buffer(enc, partial, 1);
++        ggml_metal_encoder_set_buffer(enc, out, 2);
++        ggml_metal_encoder_dispatch_threadgroups(enc, tokens*args.q_heads, 1, 1, 128, 1, 1);
++    }
++}
++
+ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+     struct ggml_tensor * node = ctx->node(idx);
+ 
+@@ -491,6 +569,15 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             {
+                 n_fuse = ggml_metal_op_flash_attn_ext(ctx, idx);
+             } break;
++        case GGML_OP_SEAL_KV_STORE:
++            ggml_metal_op_seal_kv_store(ctx, node);
++            break;
++        case GGML_OP_SEAL_KV_ENCODE:
++            ggml_metal_op_seal_kv_encode(ctx, node);
++            break;
++        case GGML_OP_SEAL_KV_ATTN:
++            ggml_metal_op_seal_kv_attn(ctx, node);
++            break;
+         case GGML_OP_SET:
+             {
+                 n_fuse = ggml_metal_op_set(ctx, idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 2330bff..1eae1af 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -43,6 +43,7 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
++size_t ggml_metal_op_seal_kv_extra(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_idx(const struct ggml_tensor * op);
+ size_t ggml_metal_op_flash_attn_ext_extra_rows(const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index bcd70c7..15115eb 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -302,6 +302,9 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
+                 res += ggml_metal_op_flash_attn_ext_extra_idx(tensor);
+                 res += ggml_metal_op_flash_attn_ext_extra_rows(tensor);
+             } break;
++        case GGML_OP_SEAL_KV_ATTN:
++            res += ggml_metal_op_seal_kv_extra(tensor);
++            break;
+         case GGML_OP_CUMSUM:
+         case GGML_OP_ARGSORT:
+             {
+diff --git a/ggml/src/ggml-metal/kernels/seal_kv.metal b/ggml/src/ggml-metal/kernels/seal_kv.metal
+new file mode 100644
+index 0000000..767f918
+--- /dev/null
++++ b/ggml/src/ggml-metal/kernels/seal_kv.metal
+@@ -0,0 +1,63 @@
++#include "common.h"
++#include "ggml-seal-kv-gpu.h"
++
++kernel void kernel_seal_kv_store(
++        constant seal_kv_store_args & args [[buffer(0)]],
++        device const float * x             [[buffer(1)]],
++        device const int * positions       [[buffer(2)]],
++        device uint * cache                [[buffer(3)]],
++        uint3 group [[threadgroup_position_in_grid]],
++        uint i [[thread_index_in_threadgroup]]) {
++    threadgroup float features[seal_kv_gpu::threads];
++    seal_kv_gpu::store(args, x, positions, cache, features, group.x, group.y, i);
++}
++
++#define SEAL_KV_ENCODE(BITS) \
++kernel void kernel_seal_kv_encode_##BITS( \
++        constant seal_kv_encode_args & args [[buffer(0)]], \
++        device const int * positions        [[buffer(1)]], \
++        device uint * cache                 [[buffer(2)]], \
++        uint3 group [[threadgroup_position_in_grid]], \
++        uint i [[thread_index_in_threadgroup]]) { \
++    threadgroup seal_kv_gpu::encode_work<BITS> work; \
++    seal_kv_gpu::encode<BITS>(args, positions, cache, work, group.x, group.y, group.z, i); \
++}
++
++SEAL_KV_ENCODE(2)
++SEAL_KV_ENCODE(4)
++#undef SEAL_KV_ENCODE
++
++#define SEAL_KV_ATTN(DIM, K, V) \
++kernel void kernel_seal_kv_attn_##DIM##_##K##_##V( \
++        constant seal_kv_attn_args & args [[buffer(0)]], \
++        device const float * q            [[buffer(1)]], \
++        device const uint * k             [[buffer(2)]], \
++        device const uint * v             [[buffer(3)]], \
++        device const int * positions      [[buffer(4)]], \
++        device float * dst                [[buffer(5)]], \
++        device float * partial            [[buffer(6)]], \
++        uint3 group [[threadgroup_position_in_grid]], \
++        uint lane [[thread_index_in_simdgroup]], \
++        uint simdgroup [[simdgroup_index_in_threadgroup]]) { \
++    threadgroup seal_kv_gpu::attn_work<DIM> work; \
++    seal_kv_gpu::attention<DIM,K,V>(args, q, k, v, positions, dst, partial, work, group.x, group.y, group.z, \
++            simdgroup*seal_kv_gpu::lanes + lane); \
++}
++
++SEAL_KV_ATTN(64, 2, 2)
++SEAL_KV_ATTN(64, 4, 2)
++SEAL_KV_ATTN(64, 4, 4)
++SEAL_KV_ATTN(128, 2, 2)
++SEAL_KV_ATTN(128, 4, 2)
++SEAL_KV_ATTN(128, 4, 4)
++#undef SEAL_KV_ATTN
++
++kernel void kernel_seal_kv_merge(
++        constant seal_kv_merge_args & args [[buffer(0)]],
++        device const float * partial       [[buffer(1)]],
++        device float * dst                 [[buffer(2)]],
++        uint3 group [[threadgroup_position_in_grid]],
++        uint i [[thread_index_in_threadgroup]]) {
++    threadgroup seal_kv_gpu::merge_work work;
++    seal_kv_gpu::merge(args, partial, dst, work, group.x, i);
++}
+diff --git a/ggml/src/ggml-seal-kv-codebook.inc b/ggml/src/ggml-seal-kv-codebook.inc
+new file mode 100644
+index 0000000..fd52300
+--- /dev/null
++++ b/ggml/src/ggml-seal-kv-codebook.inc
+@@ -0,0 +1,9 @@
++// L=10 CPTC Gaussian cell means (SealKV Appendix F), rounded to E2M5.
++6.75000000f, 6.00000000f, 5.62500000f, 5.37500000f, 5.12500000f, 4.87500000f, 4.75000000f, 4.62500000f,
++4.50000000f, 4.37500000f, 4.25000000f, 4.12500000f, 3.93750000f, 3.81250000f, 3.75000000f, 3.62500000f,
++3.50000000f, 3.43750000f, 3.31250000f, 3.25000000f, 3.18750000f, 3.06250000f, 3.00000000f, 2.87500000f,
++2.81250000f, 2.75000000f, 2.68750000f, 2.62500000f, 2.50000000f, 2.43750000f, 2.37500000f, 2.31250000f,
++2.25000000f, 2.12500000f, 2.06250000f, 2.00000000f, 1.90625000f, 1.84375000f, 1.78125000f, 1.68750000f,
++1.62500000f, 1.56250000f, 1.46875000f, 1.40625000f, 1.34375000f, 1.28125000f, 1.21875000f, 1.12500000f,
++1.06250000f, 1.00000000f, 0.93750000f, 0.87500000f, 0.78125000f, 0.71875000f, 0.65625000f, 0.59375000f,
++0.50000000f, 0.43750000f, 0.37500000f, 0.31250000f, 0.21875000f, 0.15625000f, 0.06250000f, 0.00000000f
+diff --git a/ggml/src/ggml-seal-kv-gpu.h b/ggml/src/ggml-seal-kv-gpu.h
+new file mode 100644
+index 0000000..306eed9
+--- /dev/null
++++ b/ggml/src/ggml-seal-kv-gpu.h
+@@ -0,0 +1,550 @@
++#pragma once
++
++struct seal_kv_store_args {
++    unsigned dim, heads, ring, head_stride, token_stride;
++};
++
++struct seal_kv_encode_args {
++    unsigned dim, heads, ring, words, cache_stride;
++};
++
++struct seal_kv_attn_args {
++    unsigned q_heads, kv_heads, ring, head_stride, token_stride, splits, chunk;
++    float scale;
++};
++
++struct seal_kv_merge_args {
++    unsigned dim, splits;
++};
++
++struct seal_kv_split {
++    unsigned chunk, count;
++};
++
++inline seal_kv_split seal_kv_split_plan(unsigned extent, unsigned tokens) {
++    const unsigned minimum = tokens <= 8 ? 128 : 1024;
++    const unsigned balanced = (extent + 127) / 128;
++    const unsigned chunk = ((minimum > balanced ? minimum : balanced) + 15) & ~15u;
++    return {chunk, (extent + chunk - 1) / chunk};
++}
++
++#if defined(__METAL_VERSION__) || defined(__CUDACC__)
++#if defined(__METAL_VERSION__)
++#define GGML_SEAL_KV_GLSL
++#define SEAL_INLINE inline
++#define SEAL_DEVICE device
++#define SEAL_GROUP threadgroup
++#define SEAL_THREAD thread
++#define SEAL_CONSTANT constant
++#define SEAL_F2U(x) as_type<uint>(x)
++#define SEAL_U2F(x) as_type<float>(x)
++#define SEAL_F16(x) float(half(x))
++#define SEAL_SYNC() threadgroup_barrier(mem_flags::mem_threadgroup)
++#define SEAL_SHUFFLE(x, offset) simd_shuffle_xor(x, ushort(offset))
++#define SEAL_SUM(x) simd_sum(x)
++#else
++#define SEAL_INLINE __device__ __forceinline__
++#define SEAL_DEVICE
++#define SEAL_GROUP
++#define SEAL_THREAD
++#define SEAL_CONSTANT __device__ __constant__
++#define SEAL_F2U(x) __float_as_uint(x)
++#define SEAL_U2F(x) __uint_as_float(x)
++#define SEAL_F16(x) __half2float(__float2half_rn(x))
++#define SEAL_SYNC() __syncthreads()
++#define SEAL_SHUFFLE(x, offset) ggml_cuda_shfl_xor(x, offset, lanes)
++#define SEAL_SUM(x) seal_warp_sum(x)
++#endif
++
++#include "ggml-seal-kv.h"
++
++namespace seal_kv_gpu {
++
++SEAL_CONSTANT const float gaussian[64] = {
++#include "ggml-seal-kv-codebook.inc"
++};
++
++constexpr unsigned threads = 128;
++#if defined(__METAL_VERSION__)
++constexpr unsigned lanes = 32;
++#else
++constexpr unsigned lanes = ggml_cuda_get_physical_warp_size();
++#endif
++constexpr unsigned subgroups = threads / lanes;
++constexpr unsigned prefix = GGML_SEAL_KV_PREFIX;
++constexpr unsigned lag = GGML_SEAL_KV_LAG;
++constexpr unsigned block = GGML_SEAL_KV_BLOCK;
++
++#if !defined(__METAL_VERSION__)
++SEAL_INLINE float seal_warp_sum(float x) {
++    for (unsigned shift = lanes / 2; shift > 0; shift /= 2) {
++        x += SEAL_SHUFFLE(x, shift);
++    }
++    return x;
++}
++#endif
++
++SEAL_INLINE float centroid(unsigned w) {
++    const unsigned h = (((231u*w) & 1023u) >> 4) + (((312u*w) & 1023u) >> 4);
++    return h < 64 ? -gaussian[h] : gaussian[126 - h];
++}
++
++SEAL_INLINE float bf16_float(unsigned x) {
++    return SEAL_U2F(x << 16);
++}
++
++SEAL_INLINE unsigned float_bf16(float x) {
++    const unsigned u = SEAL_F2U(x);
++    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
++}
++
++SEAL_INLINE float rotation_sign(unsigned d, unsigned dim) {
++    unsigned x = (d & (dim / 2 - 1)) + 1;
++    x = (x ^ (x >> 16)) * 0x45d9f3bu;
++    x = (x ^ (x >> 16)) * 0x45d9f3bu;
++    return ((x ^ (x >> 16) ^ (d / (dim / 2))) & 1) ? -1.0f : 1.0f;
++}
++
++SEAL_INLINE float rotation_scale(unsigned dim) {
++    return dim == 64 ? 0.125f : 0.08838834764831845f;
++}
++
++SEAL_INLINE unsigned dense_offset(unsigned pos, unsigned head, unsigned dim, unsigned heads, unsigned ring) {
++    const unsigned slot = pos < prefix ? pos : prefix + (pos - prefix) % ring;
++    return (slot * heads + head) * (dim / 2);
++}
++
++SEAL_INLINE unsigned sealed_offset(unsigned pos, unsigned head, unsigned dim, unsigned heads, unsigned ring, unsigned words) {
++    return (prefix + ring) * heads * (dim / 2) + (((pos - prefix) / block) * heads + head) * words;
++}
++
++SEAL_INLINE float dense_value(SEAL_DEVICE const unsigned * row, unsigned d) {
++    return bf16_float(row[d/2] >> (16 * (d & 1)));
++}
++
++SEAL_INLINE float mean_value(SEAL_DEVICE const unsigned * row, unsigned d, float scale) {
++    return float(int((row[1 + d/8] >> (4*(d%8))) & 15) - 8) * scale;
++}
++
++SEAL_INLINE void hadamard(SEAL_GROUP float * a, unsigned dim, unsigned i) {
++    SEAL_SYNC();
++    for (unsigned step = 1; step < dim; step *= 2) {
++        const float x = a[i];
++        const float y = a[i ^ step];
++        SEAL_SYNC();
++        a[i] = (i & step) ? y - x : x + y;
++        SEAL_SYNC();
++    }
++}
++
++SEAL_INLINE void store(seal_kv_store_args p, SEAL_DEVICE const float * x, SEAL_DEVICE const int * positions,
++        SEAL_DEVICE unsigned * cache, SEAL_GROUP float * features, unsigned token, unsigned head, unsigned i) {
++    features[i] = i < p.dim ? x[token*p.token_stride + head*p.head_stride + i] : 0.0f;
++    hadamard(features, p.dim, i);
++    if (2*i < p.dim) {
++        const unsigned d = 2*i;
++        const float s = rotation_scale(p.dim);
++        cache[dense_offset(positions[token], head, p.dim, p.heads, p.ring) + i] =
++            float_bf16(features[d] * s * rotation_sign(d, p.dim)) |
++            (float_bf16(features[d+1] * s * rotation_sign(d+1, p.dim)) << 16);
++    }
++}
++
++template<unsigned Bits>
++struct encode_work {
++    static constexpr unsigned states = 1024u >> Bits;
++    static constexpr unsigned symbols = 32u / Bits;
++    float x[threads];
++    float tmp[threads];
++    float costs[2][states];
++    float book[1024];
++    unsigned trace[states * threads / symbols];
++    unsigned boundary;
++};
++
++template<unsigned Bits>
++SEAL_INLINE void encode(seal_kv_encode_args p, SEAL_DEVICE const int * positions, SEAL_DEVICE unsigned * base,
++        SEAL_GROUP encode_work<Bits> & work, unsigned token, unsigned head, unsigned batch, unsigned i) {
++    const unsigned current = positions[token];
++    if (current < prefix + lag) {
++        return;
++    }
++    constexpr unsigned states = encode_work<Bits>::states;
++    constexpr unsigned symbols = encode_work<Bits>::symbols;
++    constexpr unsigned alphabet = 1u << Bits;
++    constexpr unsigned states_per_thread = (states + threads - 1) / threads;
++    const float inf = SEAL_U2F(0x7f800000u);
++    const unsigned pos = current - lag;
++    const unsigned offset = (pos - prefix) % block;
++    const unsigned mean_words = 1 + p.dim/8;
++    const unsigned residual_words = 1 + p.dim/symbols;
++    const unsigned block_words = mean_words + block * residual_words;
++    const unsigned record = sealed_offset(pos, head, p.dim, p.heads, p.ring, block_words);
++    if (record + block_words > p.words) {
++        return;
++    }
++    SEAL_DEVICE unsigned * cache = base + batch*p.cache_stride;
++    float mean = 0.0f;
++    if (i < p.dim) {
++        for (unsigned j = 0; j < block; ++j) {
++            mean += dense_value(cache + dense_offset(pos - offset + j, head, p.dim, p.heads, p.ring), i);
++        }
++        mean /= float(block);
++    }
++    work.tmp[i] = fabs(mean);
++    SEAL_SYNC();
++    for (unsigned step = threads / 2; step > 0; step /= 2) {
++        if (i < step) {
++            work.tmp[i] = fmax(work.tmp[i], work.tmp[i+step]);
++        }
++        SEAL_SYNC();
++    }
++    const unsigned mean_scale = float_bf16(work.tmp[0] / 7.0f);
++    const float ms = bf16_float(mean_scale);
++    const int code = int(fmax(-8.0f, fmin(7.0f, rint(mean / fmax(ms, 1e-30f)))));
++    if (offset == 0) {
++        work.x[i] = float(code + 8);
++        SEAL_SYNC();
++        if (i < p.dim/8) {
++            unsigned word = 0;
++            for (unsigned d = 0; d < 8; ++d) {
++                word |= unsigned(work.x[8*i+d]) << (4*d);
++            }
++            cache[record + 1 + i] = word;
++        }
++        if (i == 0) {
++            cache[record] = mean_scale;
++        }
++        SEAL_SYNC();
++    }
++    const float e = i < p.dim ? dense_value(cache + dense_offset(pos, head, p.dim, p.heads, p.ring), i) - code*ms : 0.0f;
++    work.x[i] = e;
++    SEAL_SYNC();
++    for (unsigned step = threads / 2; step > 0; step /= 2) {
++        if (i < step) {
++            work.x[i] += work.x[i+step];
++        }
++        SEAL_SYNC();
++    }
++    const float centered = i < p.dim ? e - work.x[0] / p.dim : 0.0f;
++    SEAL_SYNC();
++    work.tmp[i] = centered*centered;
++    SEAL_SYNC();
++    for (unsigned step = threads / 2; step > 0; step /= 2) {
++        if (i < step) {
++            work.tmp[i] += work.tmp[i+step];
++        }
++        SEAL_SYNC();
++    }
++    const float rho = sqrt(fmax(work.tmp[0] / p.dim, 1e-24f));
++    work.x[i] = SEAL_F16(fmax(-65504.0f, fmin(65504.0f, e*(2.0f/rho))));
++    for (unsigned w = i; w < 1024; w += threads) {
++        work.book[w] = centroid(w);
++    }
++    if (i == 0) {
++        work.boundary = 0;
++    }
++    SEAL_SYNC();
++    for (unsigned pass = 0; pass < 3; ++pass) {
++        const bool close = pass == 2;
++        const bool reverse = pass == 1;
++        const unsigned steps = close ? p.dim : GGML_SEAL_KV_BOUNDARY_STEPS;
++        for (unsigned s = i; s < states; s += threads) {
++            work.costs[0][s] = !close || s == work.boundary ? 0.0f : inf;
++        }
++        unsigned packed[states_per_thread] = {};
++        SEAL_SYNC();
++        for (unsigned j = 0; j < steps; ++j) {
++            const unsigned d = close ? j : reverse ? steps-1-j : p.dim-steps+j;
++            const unsigned plane = j & 1;
++            for (unsigned s = i; s < states; s += threads) {
++                float best = inf;
++                unsigned symbol = 0;
++                for (unsigned c = 0; c < alphabet; ++c) {
++                    const unsigned w = reverse ? s + c*states : s*alphabet + c;
++                    const unsigned next = reverse ? w >> Bits : w & (states-1);
++                    const float diff = work.x[d] - work.book[w];
++                    const float error = work.costs[plane][next] + diff*diff;
++                    if (error < best) {
++                        best = error;
++                        symbol = c;
++                    }
++                }
++                work.costs[1-plane][s] = best;
++                if (close) {
++                    const unsigned shift = d % symbols;
++                    packed[s/threads] |= symbol << (shift*Bits);
++                    if (shift == symbols-1) {
++                        work.trace[(d/symbols)*states + s] = packed[s/threads];
++                        packed[s/threads] = 0;
++                    }
++                }
++            }
++            SEAL_SYNC();
++        }
++        if (pass == 0) {
++            for (unsigned s = i; s < states; s += threads) {
++                work.trace[s] = SEAL_F2U(work.costs[0][s]);
++            }
++        } else if (reverse && i == 0) {
++            float best = inf;
++            for (unsigned s = 0; s < states; ++s) {
++                const float value = SEAL_U2F(work.trace[s]) + work.costs[0][s];
++                if (value < best) {
++                    best = value;
++                    work.boundary = s;
++                }
++            }
++        }
++        SEAL_SYNC();
++    }
++    if (i == 0) {
++        SEAL_DEVICE unsigned * out = cache + record + mean_words + offset*residual_words;
++        out[0] = float_bf16(0.5f*rho);
++        unsigned s = work.boundary;
++        unsigned packed = 0;
++        for (int d = int(p.dim)-1; d >= 0; --d) {
++            const unsigned word = unsigned(d)/symbols;
++            const unsigned shift = (unsigned(d)%symbols)*Bits;
++            const unsigned symbol = (work.trace[word*states+s] >> shift) & (alphabet-1);
++            packed |= symbol << shift;
++            s = ((s << Bits) | symbol) & (states-1);
++            if (shift == 0) {
++                out[1+word] = packed;
++                packed = 0;
++            }
++        }
++    }
++}
++
++template<unsigned Dim>
++SEAL_INLINE void rotate(SEAL_THREAD float * x, unsigned lane, bool inverse) {
++    constexpr unsigned channels = Dim / lanes;
++    if (inverse) {
++        for (unsigned j = 0; j < channels; ++j) {
++            x[j] *= rotation_sign(lane + j*lanes, Dim);
++        }
++    }
++    for (unsigned step = 1; step < lanes; step *= 2) {
++        for (unsigned j = 0; j < channels; ++j) {
++            const float y = SEAL_SHUFFLE(x[j], step);
++            x[j] = (lane & step) ? y - x[j] : x[j] + y;
++        }
++    }
++    for (unsigned step = 1; step < channels; step *= 2) {
++        for (unsigned i = 0; i < channels; i += 2*step) {
++            for (unsigned j = i; j < i+step; ++j) {
++                const float a = x[j];
++                const float b = x[j+step];
++                x[j] = a + b;
++                x[j+step] = a - b;
++            }
++        }
++    }
++    for (unsigned j = 0; j < channels; ++j) {
++        x[j] *= rotation_scale(Dim) * (inverse ? 1.0f : rotation_sign(lane + j*lanes, Dim));
++    }
++}
++
++template<unsigned Dim, unsigned Bits>
++SEAL_INLINE float residual(SEAL_DEVICE const unsigned * row, SEAL_GROUP const float * book, unsigned d) {
++    constexpr unsigned words = Dim*Bits/32;
++    const unsigned word = d*Bits/32;
++    const unsigned shift = d*Bits%32;
++    unsigned w = row[1+word] >> shift;
++    if (shift > 22) {
++        w |= row[1+(word+1)%words] << (32-shift);
++    }
++    return book[w & 1023];
++}
++
++template<unsigned Dim>
++struct attn_work {
++    float book[1024];
++    float values[subgroups][Dim + 2];
++};
++
++template<unsigned Dim, unsigned KBits, unsigned VBits>
++SEAL_INLINE void attention(seal_kv_attn_args p, SEAL_DEVICE const float * q, SEAL_DEVICE const unsigned * k,
++        SEAL_DEVICE const unsigned * v, SEAL_DEVICE const int * positions, SEAL_DEVICE float * out,
++        SEAL_DEVICE float * partial, SEAL_GROUP attn_work<Dim> & shared, unsigned q_head, unsigned token, unsigned split, unsigned i) {
++    constexpr unsigned channels = Dim / lanes;
++    constexpr unsigned kw = 1 + Dim*KBits/32;
++    constexpr unsigned vw = 1 + Dim*VBits/32;
++    constexpr unsigned mw = 1 + Dim/8;
++    const float neg_inf = SEAL_U2F(0xff800000u);
++    const unsigned lane = i % lanes;
++    const unsigned group = i / lanes;
++    const unsigned head = q_head / (p.q_heads / p.kv_heads);
++    const unsigned first = split*p.chunk;
++    const unsigned end = positions[token] + 1;
++    const unsigned stop = min(first + p.chunk, end);
++    const unsigned boundary = end < prefix + lag ? prefix : prefix + ((end-prefix-lag)/block)*block;
++    if (first < boundary && stop > prefix && first < stop) {
++        for (unsigned w = i; w < 1024; w += threads) {
++            shared.book[w] = centroid(w);
++        }
++        SEAL_SYNC();
++    }
++    float query[channels];
++    float result[channels] = {};
++    for (unsigned j = 0; j < channels; ++j) {
++        query[j] = q[token*p.token_stride + q_head*p.head_stride + lane+j*lanes];
++    }
++    rotate<Dim>(query, lane, false);
++    float max_score = neg_inf;
++    float denom = 0.0f;
++    for (unsigned pos = first + group*block; pos < stop; pos += subgroups*block) {
++        const bool coded = pos >= prefix && pos < boundary;
++        unsigned km = 0;
++        unsigned vm = 0;
++        float k_mean = 0.0f;
++        float v_mean[channels];
++        if (coded) {
++            km = sealed_offset(pos, head, Dim, p.kv_heads, p.ring, mw + block*kw);
++            vm = sealed_offset(pos, head, Dim, p.kv_heads, p.ring, mw + block*vw);
++            const float ks = bf16_float(k[km]);
++            const float vs = bf16_float(v[vm]);
++            for (unsigned j = 0; j < channels; ++j) {
++                const unsigned d = lane+j*lanes;
++                k_mean += query[j]*mean_value(k+km, d, ks);
++                v_mean[j] = mean_value(v+vm, d, vs);
++            }
++            k_mean = SEAL_SUM(k_mean);
++        }
++        const unsigned count = min(block, stop-pos);
++        float scores[block];
++        float new_max = max_score;
++        for (unsigned t = 0; t < count; ++t) {
++            SEAL_DEVICE const unsigned * kr = k + (coded ? km+mw+t*kw : dense_offset(pos+t, head, Dim, p.kv_heads, p.ring));
++            float score = 0.0f;
++            for (unsigned j = 0; j < channels; ++j) {
++                const unsigned d = lane+j*lanes;
++                score += query[j] * (coded ? residual<Dim,KBits>(kr, shared.book, d) : dense_value(kr, d));
++            }
++            score = SEAL_SUM(score);
++            scores[t] = (coded ? score*bf16_float(kr[0]) + k_mean : score) * p.scale;
++            new_max = fmax(new_max, scores[t]);
++        }
++        const float rescale = exp(max_score-new_max);
++        max_score = new_max;
++        for (unsigned j = 0; j < channels; ++j) {
++            result[j] *= rescale;
++        }
++        float weight_sum = 0.0f;
++        for (unsigned t = 0; t < count; ++t) {
++            SEAL_DEVICE const unsigned * vr = v + (coded ? vm+mw+t*vw : dense_offset(pos+t, head, Dim, p.kv_heads, p.ring));
++            float w = exp(scores[t]-max_score);
++            weight_sum += w;
++            w *= coded ? bf16_float(vr[0]) : 1.0f;
++            for (unsigned j = 0; j < channels; ++j) {
++                const unsigned d = lane+j*lanes;
++                result[j] += w * (coded ? residual<Dim,VBits>(vr, shared.book, d) : dense_value(vr, d));
++            }
++        }
++        denom = denom*rescale + weight_sum;
++        if (coded) {
++            for (unsigned j = 0; j < channels; ++j) {
++                result[j] += weight_sum*v_mean[j];
++            }
++        }
++    }
++    for (unsigned j = 0; j < channels; ++j) {
++        shared.values[group][lane+j*lanes] = result[j];
++    }
++    if (lane == 0) {
++        shared.values[group][Dim] = max_score;
++        shared.values[group][Dim+1] = denom;
++    }
++    SEAL_SYNC();
++    if (group != 0) {
++        return;
++    }
++    max_score = neg_inf;
++    denom = 0.0f;
++    for (unsigned s = 0; s < subgroups; ++s) {
++        max_score = fmax(max_score, shared.values[s][Dim]);
++    }
++    for (unsigned j = 0; j < channels; ++j) {
++        result[j] = 0.0f;
++    }
++    if (first < stop) {
++        for (unsigned s = 0; s < subgroups; ++s) {
++            const float w = exp(shared.values[s][Dim]-max_score);
++            denom += w*shared.values[s][Dim+1];
++            for (unsigned j = 0; j < channels; ++j) {
++                result[j] += w*shared.values[s][lane+j*lanes];
++            }
++        }
++    }
++    const unsigned row = token*p.q_heads + q_head;
++    if (p.splits == 1) {
++        rotate<Dim>(result, lane, true);
++        for (unsigned j = 0; j < channels; ++j) {
++            out[row*Dim + lane+j*lanes] = result[j]/denom;
++        }
++    } else {
++        SEAL_DEVICE float * target = partial + (row*p.splits + split)*(Dim+2);
++        for (unsigned j = 0; j < channels; ++j) {
++            target[lane+j*lanes] = result[j];
++        }
++        if (lane == 0) {
++            target[Dim] = max_score;
++            target[Dim+1] = denom;
++        }
++    }
++}
++
++struct merge_work {
++    float weights[128];
++    float values[threads];
++    float denom;
++};
++
++SEAL_INLINE void merge(seal_kv_merge_args p, SEAL_DEVICE const float * partial, SEAL_DEVICE float * out,
++        SEAL_GROUP merge_work & work, unsigned row, unsigned i) {
++    const unsigned stride = p.dim + 2;
++    partial += row*p.splits*stride;
++    if (i == 0) {
++        float m = SEAL_U2F(0xff800000u);
++        for (unsigned s = 0; s < p.splits; ++s) {
++            m = fmax(m, partial[s*stride+p.dim]);
++        }
++        float d = 0.0f;
++        for (unsigned s = 0; s < p.splits; ++s) {
++            work.weights[s] = exp(partial[s*stride+p.dim]-m);
++            d += work.weights[s]*partial[s*stride+p.dim+1];
++        }
++        work.denom = d;
++    }
++    SEAL_SYNC();
++    float sum = 0.0f;
++    if (i < p.dim) {
++        for (unsigned s = 0; s < p.splits; ++s) {
++            sum += work.weights[s]*partial[s*stride+i];
++        }
++    }
++    work.values[i] = sum * rotation_sign(i, p.dim);
++    hadamard(work.values, p.dim, i);
++    if (i < p.dim) {
++        out[row*p.dim+i] = work.values[i] * rotation_scale(p.dim) / work.denom;
++    }
++}
++
++} // namespace seal_kv_gpu
++
++#undef SEAL_INLINE
++#undef SEAL_DEVICE
++#undef SEAL_GROUP
++#undef SEAL_THREAD
++#undef SEAL_CONSTANT
++#undef SEAL_F2U
++#undef SEAL_U2F
++#undef SEAL_F16
++#undef SEAL_SYNC
++#undef SEAL_SHUFFLE
++#undef SEAL_SUM
++#if defined(__METAL_VERSION__)
++#undef GGML_SEAL_KV_GLSL
++#endif
++#endif
+diff --git a/ggml/src/ggml-seal-kv.h b/ggml/src/ggml-seal-kv.h
+new file mode 100644
+index 0000000..b991348
+--- /dev/null
++++ b/ggml/src/ggml-seal-kv.h
+@@ -0,0 +1,42 @@
++#ifndef GGML_SEAL_KV_H
++#define GGML_SEAL_KV_H
++
++#define GGML_SEAL_KV_PREFIX 128
++#define GGML_SEAL_KV_BLOCK 16
++#define GGML_SEAL_KV_LAG 240
++#define GGML_SEAL_KV_BOUNDARY_STEPS 16
++#define GGML_SEAL_KV_WINDOW (GGML_SEAL_KV_LAG + GGML_SEAL_KV_BLOCK)
++#define GGML_SEAL_KV_MAX_BATCH 256
++
++#ifndef GGML_SEAL_KV_GLSL
++#include <stdint.h>
++
++static inline int32_t ggml_seal_kv_ring(int32_t batch) {
++    return GGML_SEAL_KV_WINDOW + batch;
++}
++
++static inline int32_t ggml_seal_kv_boundary(int32_t end) {
++    const int32_t eligible = end - GGML_SEAL_KV_PREFIX - GGML_SEAL_KV_LAG;
++    return GGML_SEAL_KV_PREFIX + (eligible > 0 ? eligible / GGML_SEAL_KV_BLOCK * GGML_SEAL_KV_BLOCK : 0);
++}
++
++static inline int32_t ggml_seal_kv_code_words(int32_t dim, int32_t bits) {
++    return dim * bits / 32;
++}
++
++static inline int32_t ggml_seal_kv_mean_words(int32_t dim) {
++    return 1 + dim / 8;
++}
++
++static inline int32_t ggml_seal_kv_block_words(int32_t dim, int32_t bits) {
++    return ggml_seal_kv_mean_words(dim) + GGML_SEAL_KV_BLOCK * (1 + ggml_seal_kv_code_words(dim, bits));
++}
++
++static inline int64_t ggml_seal_kv_words(int32_t dim, int32_t heads, int32_t capacity, int32_t ring, int32_t bits) {
++    const int64_t slots = GGML_SEAL_KV_PREFIX + ring;
++    const int64_t dense = capacity < slots ? capacity : slots;
++    const int64_t middle = ggml_seal_kv_boundary(capacity) - GGML_SEAL_KV_PREFIX;
++    return heads * (dense * (dim / 2) + middle / GGML_SEAL_KV_BLOCK * ggml_seal_kv_block_words(dim, bits));
++}
++#endif
++#endif
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 4887152..5d28187 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1022,6 +1022,10 @@ struct vk_device_struct {
+     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+     vk_pipeline pipeline_top_k_mask_f16;
+     vk_pipeline pipeline_top_k_mask_f32;
++    vk_pipeline pipeline_seal_kv_store;
++    vk_pipeline pipeline_seal_kv_encode[2];
++    vk_pipeline pipeline_seal_kv_attn[2][3][2];
++    vk_pipeline pipeline_seal_kv_merge;
+     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
+     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
+     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index bab6faa..d11745e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,4 +1,34 @@
+ #include "ggml-vulkan-common.h"
++#include "ggml-seal-kv.h"
++
++struct vk_seal_kv_store_params {
++    uint32_t dim, heads, ring, stride_head, stride_token, x_offset;
++};
++
++struct vk_seal_kv_encode_params {
++    uint32_t dim, heads, ring, capacity_words, cache_stride;
++};
++
++struct vk_seal_kv_attn_params {
++    uint32_t q_heads, kv_heads, ring, nq, q_stride_head, q_stride_token, q_offset, splits, chunk;
++    float scale;
++};
++
++struct vk_seal_kv_merge_params {
++    uint32_t dim, splits;
++};
++
++static uint32_t ggml_vk_seal_kv_lanes(const vk_device & device) {
++    return device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control ?
++        std::clamp(16u, device->subgroup_min_size, device->subgroup_max_size) : device->subgroup_size;
++}
++
++static bool ggml_vk_seal_kv_supported(const vk_device & device) {
++    const uint32_t lanes = ggml_vk_seal_kv_lanes(device);
++    return device->subgroup_arithmetic && device->subgroup_shuffle &&
++        lanes >= 8 && lanes <= 64 && 64 % lanes == 0 &&
++        (!device->subgroup_size_control || lanes <= device->subgroup_max_size);
++}
+ 
+ #define GGML_COMMON_DECL_CPP
+ #define GGML_COMMON_IMPL_CPP
+@@ -4335,6 +4365,30 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
+     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
++    if (ggml_vk_seal_kv_supported(device)) {
++        const uint32_t lanes = ggml_vk_seal_kv_lanes(device);
++        ggml_vk_create_pipeline(device, device->pipeline_seal_kv_store, "seal_kv_store",
++                seal_kv_store_len, seal_kv_store_data, "main", 3, sizeof(vk_seal_kv_store_params), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_seal_kv_encode[0], "seal_kv_encode_2",
++                seal_kv_encode_2_len, seal_kv_encode_2_data, "main", 2, sizeof(vk_seal_kv_encode_params), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_seal_kv_encode[1], "seal_kv_encode_4",
++                seal_kv_encode_4_len, seal_kv_encode_4_data, "main", 2, sizeof(vk_seal_kv_encode_params), {1, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_seal_kv_merge, "seal_kv_merge",
++                seal_kv_merge_len, seal_kv_merge_data, "main", 2, sizeof(vk_seal_kv_merge_params), {1, 1, 1}, {}, 1);
++        for (uint32_t d = 0; d < 2; ++d) {
++            for (uint32_t m = 0; m < 3; ++m) {
++                const uint32_t dim = 64u << d;
++                const uint32_t k_bits = m == 0 ? 2 : 4;
++                const uint32_t v_bits = m == 2 ? 4 : 2;
++                for (uint32_t decode = 0; decode < 2; ++decode) {
++                    const uint32_t threads = decode ? std::min(128u, lanes * 4) : lanes;
++                    ggml_vk_create_pipeline(device, device->pipeline_seal_kv_attn[d][m][decode], "seal_kv_attn",
++                            seal_kv_attn_len, seal_kv_attn_data, "main", 6, sizeof(vk_seal_kv_attn_params),
++                            {1, 1, 1}, {lanes, dim, k_bits, v_bits, threads}, 1, false, device->subgroup_require_full_support, lanes);
++                }
++            }
++        }
++    }
+ 
+     for (auto &s : device->pipeline_solve_tri_f32) {
+         const vk_solve_tri_pipeline_state &state = s.first;
+@@ -13637,6 +13691,81 @@ void ggml_vk_mean(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
+     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_MEAN, p);
+ }
+ 
++static void ggml_vk_seal_kv_store(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
++    const ggml_tensor * x = dst->src[0];
++    vk_pipeline & pipeline = ctx->device->pipeline_seal_kv_store;
++    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x, true);
++    const vk_subbuffer cache_buf = ggml_vk_tensor_subbuffer(ctx, dst);
++    const vk_seal_kv_store_params pc{
++        uint32_t(x->ne[0]), uint32_t(x->ne[1]), uint32_t(ggml_get_op_params_i32(dst, 0)),
++        uint32_t(x->nb[1]/4), uint32_t(x->nb[2]/4), uint32_t((ggml_vk_tensor_buffer_offset(ctx, x) - x_buf.offset)/4),
++    };
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {x_buf, ggml_vk_tensor_subbuffer(ctx, dst->src[1]), cache_buf},
++            pc, {uint32_t(x->ne[2]), pc.heads, 1});
++}
++
++static void ggml_vk_seal_kv_encode(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
++    const ggml_tensor * positions = dst->src[0];
++    const vk_seal_kv_encode_params pc{
++        uint32_t(ggml_get_op_params_i32(dst, 0)), uint32_t(ggml_get_op_params_i32(dst, 1)),
++        uint32_t(ggml_get_op_params_i32(dst, 2)), uint32_t(dst->ne[0]), uint32_t(dst->nb[1]/4),
++    };
++    vk_pipeline & pipeline = ctx->device->pipeline_seal_kv_encode[ggml_get_op_params_i32(dst, 3) == 4];
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++            {ggml_vk_tensor_subbuffer(ctx, positions), ggml_vk_tensor_subbuffer(ctx, dst)},
++            pc, {uint32_t(positions->ne[0]), pc.heads, uint32_t(dst->ne[1])});
++}
++
++static void ggml_vk_seal_kv_attn(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const uint32_t dim = uint32_t(q->ne[0]);
++    const uint32_t extent = uint32_t(ggml_get_op_params_i32(dst, 0));
++    const uint32_t n_tokens = uint32_t(q->ne[2]);
++    const uint32_t n_heads = uint32_t(q->ne[1]);
++    const int32_t k_bits = ggml_get_op_params_i32(dst, 2);
++    const int32_t v_bits = ggml_get_op_params_i32(dst, 3);
++    const bool decode = n_tokens <= 8;
++    const uint32_t chunk_min = decode ? 128 : 1024;
++    const uint32_t chunk = GGML_PAD(std::max(chunk_min, CEIL_DIV(extent, 128u)), GGML_SEAL_KV_BLOCK);
++    const uint32_t splits = CEIL_DIV(extent, chunk);
++    const vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, q, true);
++    const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
++    const vk_seal_kv_attn_params pc{
++        n_heads, uint32_t(ggml_get_op_params_i32(dst, 4)), uint32_t(ggml_get_op_params_i32(dst, 1)), n_tokens,
++        uint32_t(q->nb[1]/4), uint32_t(q->nb[2]/4), uint32_t((ggml_vk_tensor_buffer_offset(ctx, q) - q_buf.offset)/4),
++        splits, chunk, ggml_get_op_params_f32(dst, 5),
++    };
++
++    vk_subbuffer partial = dst_buf;
++    if (splits > 1) {
++        const size_t bytes = size_t(n_tokens) * n_heads * splits * (dim + 2) * sizeof(float);
++        if (ctx->prealloc_size_split_k < bytes) {
++            ctx->prealloc_size_split_k = bytes;
++            ggml_vk_preallocate_buffers(ctx, subctx);
++        }
++        if (ctx->prealloc_split_k_need_sync) {
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++        partial = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
++    }
++    vk_pipeline & pipeline = ctx->device->pipeline_seal_kv_attn[dim == 128][k_bits == 2 ? 0 : v_bits == 2 ? 1 : 2][decode];
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++            {q_buf, ggml_vk_tensor_subbuffer(ctx, dst->src[1]), ggml_vk_tensor_subbuffer(ctx, dst->src[2]),
++             ggml_vk_tensor_subbuffer(ctx, dst->src[3]), dst_buf, partial},
++            pc, {n_heads, n_tokens, splits});
++    if (splits > 1) {
++        ggml_vk_sync_buffers(ctx, subctx);
++        vk_pipeline & merge = ctx->device->pipeline_seal_kv_merge;
++        ggml_pipeline_request_descriptor_sets(ctx, merge, 1);
++        ggml_vk_dispatch_pipeline(ctx, subctx, merge, {partial, dst_buf}, vk_seal_kv_merge_params{dim, splits},
++                {n_heads, n_tokens, 1});
++        ctx->prealloc_split_k_need_sync = true;
++    }
++}
++
+ void ggml_vk_cumsum(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+     vk_op_sum_rows_push_constants pc = vk_op_sum_rows_push_constants_init(src0, dst, src0->ne[0]);
+     // Use the single pass shader when the rows are small or there are enough rows to fill the GPU.
+@@ -14826,6 +14955,18 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+ 
++    case GGML_OP_SEAL_KV_STORE:
++        ggml_vk_seal_kv_store(ctx, compute_ctx, node);
++        break;
++
++    case GGML_OP_SEAL_KV_ENCODE:
++        ggml_vk_seal_kv_encode(ctx, compute_ctx, node);
++        break;
++
++    case GGML_OP_SEAL_KV_ATTN:
++        ggml_vk_seal_kv_attn(ctx, compute_ctx, node);
++        break;
++
+     case GGML_OP_RWKV_WKV6:
+         ggml_vk_rwkv_wkv6(ctx, compute_ctx, node);
+ 
+@@ -17765,6 +17906,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+ 
+                 return true;
+             }
++        case GGML_OP_SEAL_KV_STORE:
++        case GGML_OP_SEAL_KV_ENCODE:
++        case GGML_OP_SEAL_KV_ATTN:
++            return ggml_vk_seal_kv_supported(device);
+         case GGML_OP_FLASH_ATTN_EXT:
+             {
+                 if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op)) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_attn.comp b/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_attn.comp
+new file mode 100644
+index 0000000..230c338
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_attn.comp
+@@ -0,0 +1,230 @@
++#version 450
++#extension GL_GOOGLE_include_directive : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++
++#include "seal_kv_common.glsl"
++
++layout(local_size_x_id = 4, local_size_y = 1, local_size_z = 1) in;
++layout(constant_id = 0) const uint LANES = 32;
++layout(constant_id = 1) const uint DIM = 128;
++layout(constant_id = 2) const uint K_BITS = 4;
++layout(constant_id = 3) const uint V_BITS = 4;
++layout(constant_id = 4) const uint WG = 64;
++
++layout(binding = 0) readonly buffer Q { float q[]; };
++layout(binding = 1) readonly buffer K { uint k[]; };
++layout(binding = 2) readonly buffer V { uint v[]; };
++layout(binding = 3) readonly buffer Positions { uint positions[]; };
++layout(binding = 4) writeonly buffer Output { float output_values[]; };
++layout(binding = 5) writeonly buffer Partial { float partial[]; };
++
++layout(push_constant) uniform Params {
++    uint q_heads;
++    uint kv_heads;
++    uint ring;
++    uint nq;
++    uint q_stride_head;
++    uint q_stride_token;
++    uint q_offset;
++    uint splits;
++    uint chunk;
++    float scale;
++} p;
++
++const uint CHANNELS = DIM / LANES;
++const uint KW = 1 + DIM*K_BITS/32;
++const uint VW = 1 + DIM*V_BITS/32;
++const uint MW = 1 + DIM/8;
++const uint SUBGROUPS = WG / LANES;
++
++shared float book[1024];
++shared float subgroup_result[SUBGROUPS][DIM + 2];
++
++void rotate(inout float x[CHANNELS], bool inverse) {
++    uint lane = gl_SubgroupInvocationID;
++    if (inverse) {
++        for (uint j = 0; j < CHANNELS; ++j) {
++            x[j] *= rotation_sign(lane + j*LANES, DIM);
++        }
++    }
++    for (uint stride = 1; stride < LANES; stride *= 2) {
++        for (uint j = 0; j < CHANNELS; ++j) {
++            float y = subgroupShuffle(x[j], lane ^ stride);
++            x[j] = (lane & stride) == 0 ? x[j] + y : y - x[j];
++        }
++    }
++    for (uint stride = 1; stride < CHANNELS; stride *= 2) {
++        for (uint i = 0; i < CHANNELS; i += 2*stride) {
++            for (uint j = i; j < i+stride; ++j) {
++                float a = x[j];
++                float b = x[j+stride];
++                x[j] = a + b;
++                x[j+stride] = a - b;
++            }
++        }
++    }
++    for (uint j = 0; j < CHANNELS; ++j) {
++        x[j] *= rotation_scale(DIM) * (inverse ? 1.0 : rotation_sign(lane + j*LANES, DIM));
++    }
++}
++
++uint window(uint lo, uint hi, uint shift) {
++    uint w = lo >> shift;
++    if (shift > 22) {
++        w |= hi << (32-shift);
++    }
++    return w & 1023;
++}
++
++float key_residual(uint row, uint d) {
++    uint w = d*K_BITS/32;
++    uint shift = d*K_BITS%32;
++    uint hi = shift > 22 ? k[row + 1 + (w+1)%(KW-1)] : 0;
++    return book[window(k[row+1+w], hi, shift)];
++}
++
++float value_residual(uint row, uint d) {
++    uint w = d*V_BITS/32;
++    uint shift = d*V_BITS%32;
++    uint hi = shift > 22 ? v[row + 1 + (w+1)%(VW-1)] : 0;
++    return book[window(v[row+1+w], hi, shift)];
++}
++
++float decode_mean(uint packed, uint d, float scale) {
++    return float(int((packed >> (4*(d%8))) & 15) - 8) * scale;
++}
++
++void main() {
++    uint q_head = gl_WorkGroupID.x;
++    uint token = gl_WorkGroupID.y;
++    uint split = gl_WorkGroupID.z;
++    uint lane = gl_SubgroupInvocationID;
++    uint head = q_head / (p.q_heads / p.kv_heads);
++    uint first = split * p.chunk;
++    uint end = positions[token] + 1;
++    uint stop = min(first + p.chunk, end);
++    uint boundary = PREFIX + (max(end, PREFIX+LAG) - PREFIX-LAG) / BLOCK * BLOCK;
++    if (first < boundary && stop > PREFIX && first < stop) {
++        for (uint w = gl_LocalInvocationID.x; w < 1024; w += WG) {
++            book[w] = cptc_value(w);
++        }
++        barrier();
++    }
++    float query[CHANNELS];
++    float result[CHANNELS];
++    for (uint j = 0; j < CHANNELS; ++j) {
++        query[j] = q[p.q_offset + token*p.q_stride_token + q_head*p.q_stride_head + lane + j*LANES];
++        result[j] = 0.0;
++    }
++    rotate(query, false);
++    float max_score = uintBitsToFloat(0xff800000u);
++    float denom = 0.0;
++    for (uint pos = first + gl_SubgroupID * BLOCK; pos < stop; pos += BLOCK * SUBGROUPS) {
++        bool sealed = pos >= PREFIX && pos < boundary;
++        uint km = 0;
++        uint vm = 0;
++        float value_mean[CHANNELS];
++        float k_mean_score = 0.0;
++        if (sealed) {
++            km = sealed_offset(pos, head, DIM, p.kv_heads, p.ring, K_BITS);
++            vm = sealed_offset(pos, head, DIM, p.kv_heads, p.ring, V_BITS);
++            float ks = bf16_float(k[km]);
++            float vs = bf16_float(v[vm]);
++            for (uint j = 0; j < CHANNELS; ++j) {
++                uint d = lane + j*LANES;
++                k_mean_score += query[j] * decode_mean(k[km + 1 + d/8], d, ks);
++                value_mean[j] = decode_mean(v[vm + 1 + d/8], d, vs);
++            }
++            k_mean_score = subgroupAdd(k_mean_score);
++        }
++        uint count = min(BLOCK, stop-pos);
++        float scores[BLOCK];
++        float new_max = max_score;
++        for (uint t = 0; t < count; ++t) {
++            uint dense = dense_offset(pos+t, head, DIM, p.kv_heads, p.ring);
++            uint kr = sealed ? km + MW + t*KW : dense;
++            float score = 0.0;
++            for (uint j = 0; j < CHANNELS; ++j) {
++                uint d = lane + j*LANES;
++                float key = sealed ? key_residual(kr, d) : bf16_float(k[kr+d/2] >> (16*(d&1)));
++                score += query[j] * key;
++            }
++            score = subgroupAdd(score);
++            scores[t] = (sealed ? score * bf16_float(k[kr]) + k_mean_score : score) * p.scale;
++            new_max = max(new_max, scores[t]);
++        }
++        float rescale = exp(max_score - new_max);
++        max_score = new_max;
++        for (uint j = 0; j < CHANNELS; ++j) {
++            result[j] *= rescale;
++        }
++        float block_weight = 0.0;
++        for (uint t = 0; t < count; ++t) {
++            uint dense = dense_offset(pos+t, head, DIM, p.kv_heads, p.ring);
++            uint vr = sealed ? vm + MW + t*VW : dense;
++            float weight = exp(scores[t] - max_score);
++            block_weight += weight;
++            weight *= sealed ? bf16_float(v[vr]) : 1.0;
++            for (uint j = 0; j < CHANNELS; ++j) {
++                uint d = lane + j*LANES;
++                float value = sealed ? value_residual(vr, d) : bf16_float(v[vr+d/2] >> (16*(d&1)));
++                result[j] += weight*value;
++            }
++        }
++        denom = denom*rescale + block_weight;
++        if (sealed) {
++            for (uint j = 0; j < CHANNELS; ++j) {
++                result[j] += block_weight * value_mean[j];
++            }
++        }
++    }
++    if (SUBGROUPS > 1) {
++        uint sp = gl_SubgroupID;
++        for (uint j = 0; j < CHANNELS; ++j) {
++            subgroup_result[sp][lane + j*LANES] = result[j];
++        }
++        if (lane == 0) {
++            subgroup_result[sp][DIM] = max_score;
++            subgroup_result[sp][DIM+1] = denom;
++        }
++        barrier();
++        if (sp != 0) {
++            return;
++        }
++        max_score = uintBitsToFloat(0xff800000u);
++        for (uint s = 0; s < SUBGROUPS; ++s) {
++            max_score = max(max_score, subgroup_result[s][DIM]);
++        }
++        denom = 0.0;
++        for (uint j = 0; j < CHANNELS; ++j) {
++            result[j] = 0.0;
++        }
++        if (first < stop) {
++            for (uint s = 0; s < SUBGROUPS; ++s) {
++                float w = exp(subgroup_result[s][DIM] - max_score);
++                denom += w * subgroup_result[s][DIM+1];
++                for (uint j = 0; j < CHANNELS; ++j) {
++                    result[j] += w * subgroup_result[s][lane + j*LANES];
++                }
++            }
++        }
++    }
++    uint row = token*p.q_heads + q_head;
++    if (p.splits == 1) {
++        rotate(result, true);
++        for (uint j = 0; j < CHANNELS; ++j) {
++            output_values[row*DIM + lane + j*LANES] = result[j] / denom;
++        }
++    } else {
++        uint base = (row*p.splits + split) * (DIM+2);
++        for (uint j = 0; j < CHANNELS; ++j) {
++            partial[base + lane + j*LANES] = result[j];
++        }
++        if (lane == 0) {
++            partial[base+DIM] = max_score;
++            partial[base+DIM+1] = denom;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_common.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_common.glsl
+new file mode 100644
+index 0000000..ee0bb2e
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_common.glsl
+@@ -0,0 +1,57 @@
++#define GGML_SEAL_KV_GLSL
++#include "../../ggml-seal-kv.h"
++
++const uint PREFIX = GGML_SEAL_KV_PREFIX;
++const uint BLOCK = GGML_SEAL_KV_BLOCK;
++const uint LAG = GGML_SEAL_KV_LAG;
++
++const float gaussian[64] = float[64](
++#include "../../ggml-seal-kv-codebook.inc"
++);
++
++float cptc_value(uint w) {
++    uint h = (((231u*w) & 1023u) >> 4) + (((312u*w) & 1023u) >> 4);
++    return h < 64 ? -gaussian[h] : gaussian[126 - h];
++}
++
++uint dense_offset(uint pos, uint head, uint dim, uint heads, uint ring) {
++    uint slot = pos < PREFIX ? pos : PREFIX + (pos - PREFIX) % ring;
++    return (slot * heads + head) * (dim / 2);
++}
++
++uint mean_words(uint dim) {
++    return 1 + dim / 8;
++}
++
++uint residual_words(uint dim, uint bits) {
++    return 1 + dim * bits / 32;
++}
++
++uint block_words(uint dim, uint bits) {
++    return mean_words(dim) + BLOCK * residual_words(dim, bits);
++}
++
++uint sealed_offset(uint pos, uint head, uint dim, uint heads, uint ring, uint bits) {
++    return (PREFIX + ring) * heads * (dim / 2) +
++        (((pos - PREFIX) / BLOCK) * heads + head) * block_words(dim, bits);
++}
++
++float rotation_sign(uint d, uint dim) {
++    uint x = (d & (dim / 2 - 1)) + 1;
++    x = (x ^ (x >> 16)) * 0x45d9f3bu;
++    x = (x ^ (x >> 16)) * 0x45d9f3bu;
++    return ((x ^ (x >> 16) ^ (d / (dim / 2))) & 1) != 0 ? -1.0 : 1.0;
++}
++
++float rotation_scale(uint dim) {
++    return dim == 64 ? 0.125 : 0.08838834764831845;
++}
++
++float bf16_float(uint x) {
++    return uintBitsToFloat(x << 16);
++}
++
++uint float_bf16(float x) {
++    uint u = floatBitsToUint(x);
++    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_merge.comp b/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_merge.comp
+new file mode 100644
+index 0000000..8e14277
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_merge.comp
+@@ -0,0 +1,58 @@
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "seal_kv_common.glsl"
++
++layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer Partial { float partial[]; };
++layout(binding = 1) writeonly buffer Output { float output_values[]; };
++
++layout(push_constant) uniform Params {
++    uint dim;
++    uint splits;
++} p;
++
++shared float weights[128];
++shared float values[128];
++shared float denominator;
++
++void main() {
++    uint lane = gl_LocalInvocationID.x;
++    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
++    uint stride = p.dim + 2;
++    uint base = row * p.splits * stride;
++    if (lane == 0) {
++        float m = uintBitsToFloat(0xff800000u);
++        for (uint s = 0; s < p.splits; ++s) {
++            m = max(m, partial[base+s*stride+p.dim]);
++        }
++        float z = 0.0;
++        for (uint s = 0; s < p.splits; ++s) {
++            float w = exp(partial[base+s*stride+p.dim] - m);
++            weights[s] = w;
++            z += w * partial[base+s*stride+p.dim+1];
++        }
++        denominator = z;
++    }
++    barrier();
++
++    float total = 0.0;
++    if (lane < p.dim) {
++        for (uint s = 0; s < p.splits; ++s) {
++            total += weights[s] * partial[base+s*stride+lane];
++        }
++    }
++    values[lane] = total * rotation_sign(lane, p.dim);
++    barrier();
++    for (uint step = 1; step < p.dim; step *= 2) {
++        float a = values[lane];
++        float b = values[lane ^ step];
++        barrier();
++        values[lane] = (lane & step) == 0 ? a + b : b - a;
++        barrier();
++    }
++    if (lane < p.dim) {
++        output_values[row*p.dim + lane] = values[lane] * rotation_scale(p.dim) / denominator;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_store.comp b/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_store.comp
+new file mode 100644
+index 0000000..4ed312e
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/seal_kv_store.comp
+@@ -0,0 +1,244 @@
++#version 450
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_control_flow_attributes : require
++
++#include "seal_kv_common.glsl"
++
++layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
++
++#if defined(SEAL_BITS)
++layout(binding = 0) readonly buffer Positions { uint positions[]; };
++layout(binding = 1) buffer Cache { uint cache[]; };
++layout(push_constant) uniform Params {
++    uint dim;
++    uint heads;
++    uint ring;
++    uint capacity_words;
++    uint cache_stride;
++} p;
++#else
++layout(binding = 0) readonly buffer X { float x[]; };
++layout(binding = 1) readonly buffer Positions { uint positions[]; };
++layout(binding = 2) writeonly buffer Cache { uint cache[]; };
++layout(push_constant) uniform Params {
++    uint dim;
++    uint heads;
++    uint ring;
++    uint stride_head;
++    uint stride_token;
++    uint x_offset;
++} p;
++#endif
++
++shared float features[128];
++
++#if defined(SEAL_BITS)
++const uint BITS = SEAL_BITS;
++const uint ALPHABET = 1u << BITS;
++const uint STATES = 1024 / ALPHABET;
++const uint STATE_MASK = STATES - 1;
++const uint SYMBOLS_PER_WORD = 32 / BITS;
++const uint LANES = 128;
++const uint STATES_PER_LANE = (STATES + LANES - 1) / LANES;
++const float INF = uintBitsToFloat(0x7f800000u);
++
++shared float reduction[128];
++shared float costs[2][STATES];
++shared float book[1024];
++shared uint choices[STATES * 128 / SYMBOLS_PER_WORD];
++shared uint boundary_state;
++
++float load_dense(uint base, uint d) {
++    return bf16_float(cache[base + d/2] >> (16 * (d & 1)));
++}
++
++uint cost_index(uint s) {
++    return (s & (ALPHABET-1)) * (STATES/ALPHABET) + (s >> BITS);
++}
++
++#else
++void append_row(uint token, uint pos, uint head, uint lane) {
++    features[lane] = lane < p.dim ? x[p.x_offset + token*p.stride_token + head*p.stride_head + lane] : 0.0;
++    barrier();
++    for (uint stride = 1; stride < p.dim; stride *= 2) {
++        float a = features[lane];
++        float b = features[lane ^ stride];
++        barrier();
++        features[lane] = (lane & stride) == 0 ? a + b : b - a;
++        barrier();
++    }
++    if (2 * lane < p.dim) {
++        uint lo = 2 * lane;
++        float scale = rotation_scale(p.dim);
++        uint a = float_bf16(features[lo] * scale * rotation_sign(lo, p.dim));
++        uint b = float_bf16(features[lo+1] * scale * rotation_sign(lo+1, p.dim));
++        cache[dense_offset(pos, head, p.dim, p.heads, p.ring) + lane] = a | (b << 16);
++    }
++}
++#endif
++
++#if defined(SEAL_BITS)
++void seal_row(uint cache_base, uint pos, uint head, uint lane) {
++    uint block_start = pos - (pos - PREFIX) % BLOCK;
++    uint record = sealed_offset(pos, head, p.dim, p.heads, p.ring, BITS);
++    if (record + block_words(p.dim, BITS) > p.capacity_words) {
++        return;
++    }
++    record += cache_base;
++
++    float mean = 0.0;
++    if (lane < p.dim) {
++        for (uint i = 0; i < BLOCK; ++i) {
++            mean += load_dense(cache_base + dense_offset(block_start+i, head, p.dim, p.heads, p.ring), lane);
++        }
++        mean /= float(BLOCK);
++    }
++    reduction[lane] = abs(mean);
++    barrier();
++    for (uint stride = LANES/2; stride != 0; stride >>= 1) {
++        if (lane < stride) {
++            reduction[lane] = max(reduction[lane], reduction[lane+stride]);
++        }
++        barrier();
++    }
++    uint mean_scale = float_bf16(reduction[0] / 7.0);
++    float ms = bf16_float(mean_scale);
++    barrier();
++    int code = int(clamp(roundEven(mean / max(ms, 1e-30)), -8.0, 7.0));
++    if (pos == block_start) {
++        features[lane] = float(code + 8);
++        barrier();
++        if (lane < p.dim/8) {
++            uint packed = 0;
++            for (uint d = 0; d < 8; ++d) {
++                packed |= uint(features[8*lane + d]) << (4*d);
++            }
++            cache[record + 1 + lane] = packed;
++        }
++        if (lane == 0) {
++            cache[record] = mean_scale;
++        }
++        barrier();
++    }
++
++    float e = lane < p.dim ? load_dense(cache_base + dense_offset(pos, head, p.dim, p.heads, p.ring), lane) - float(code)*ms : 0.0;
++    features[lane] = e;
++    barrier();
++    for (uint stride = LANES/2; stride != 0; stride >>= 1) {
++        if (lane < stride) {
++            features[lane] += features[lane+stride];
++        }
++        barrier();
++    }
++    float avg = features[0] / float(p.dim);
++    float centered = lane < p.dim ? e - avg : 0.0;
++    reduction[lane] = centered*centered;
++    barrier();
++    for (uint stride = LANES/2; stride != 0; stride >>= 1) {
++        if (lane < stride) {
++            reduction[lane] += reduction[lane+stride];
++        }
++        barrier();
++    }
++    float rho = sqrt(max(reduction[0] / float(p.dim), 1e-24));
++    barrier();
++    features[lane] = unpackHalf2x16(packHalf2x16(vec2(clamp(e * (2.0/rho), -65504.0, 65504.0), 0.0))).x;
++    for (uint w = lane; w < 1024; w += LANES) {
++        book[w] = cptc_value(w);
++    }
++    if (lane == 0) {
++        boundary_state = 0;
++    }
++    barrier();
++
++    // Pick a boundary from its two neighboring windows, then solve the closed path.
++    for (uint pass = 0; pass < 3; ++pass) {
++        bool close = pass == 2;
++        bool reverse = pass == 1;
++        uint steps = close ? p.dim : GGML_SEAL_KV_BOUNDARY_STEPS;
++        for (uint s = lane; s < STATES; s += LANES) {
++            costs[0][cost_index(s)] = !close || s == boundary_state ? 0.0 : INF;
++        }
++        uint history[STATES_PER_LANE];
++        for (uint s = 0; s < STATES_PER_LANE; ++s) {
++            history[s] = 0;
++        }
++        barrier();
++        for (uint step = 0; step < steps; ++step) {
++            uint d = close ? step : reverse ? steps - 1 - step : p.dim - steps + step;
++            uint read_plane = step & 1;
++            for (uint s = lane; s < STATES; s += LANES) {
++                precise float best = INF;
++                uint symbol = 0;
++                [[unroll]] for (uint c = 0; c < ALPHABET; ++c) {
++                    uint w = reverse ? s + c * STATES : s * ALPHABET + c;
++                    uint neighbor = reverse ? w >> BITS : w & STATE_MASK;
++                    precise float diff = features[d] - book[w];
++                    precise float error = costs[read_plane][cost_index(neighbor)] + diff*diff;
++                    if (error < best) {
++                        best = error;
++                        symbol = c;
++                    }
++                }
++                costs[1-read_plane][cost_index(s)] = best;
++                if (close) {
++                    uint t = d % SYMBOLS_PER_WORD;
++                    history[s/LANES] |= symbol << (t*BITS);
++                    if (t == SYMBOLS_PER_WORD - 1) {
++                        choices[(d/SYMBOLS_PER_WORD)*STATES + s] = history[s/LANES];
++                        history[s/LANES] = 0;
++                    }
++                }
++            }
++            barrier();
++        }
++        if (pass == 0) {
++            for (uint s = lane; s < STATES; s += LANES) {
++                choices[s] = floatBitsToUint(costs[0][cost_index(s)]);
++            }
++        } else if (reverse && lane == 0) {
++            float best = INF;
++            for (uint s = 0; s < STATES; ++s) {
++                float value = uintBitsToFloat(choices[s]) + costs[0][cost_index(s)];
++                if (value < best) {
++                    best = value;
++                    boundary_state = s;
++                }
++            }
++        }
++        barrier();
++    }
++
++    if (lane == 0) {
++        uint dst = record + mean_words(p.dim) + (pos - block_start) * residual_words(p.dim, BITS);
++        cache[dst] = float_bf16(rho * 0.5);
++        uint packed = 0;
++        uint s = boundary_state;
++        for (int d = int(p.dim)-1; d >= 0; --d) {
++            uint w = uint(d)/SYMBOLS_PER_WORD;
++            uint t = uint(d)%SYMBOLS_PER_WORD;
++            uint symbol = (choices[w*STATES+s] >> (t*BITS)) & (ALPHABET-1);
++            packed |= symbol << (t*BITS);
++            s = ((s << BITS) | symbol) & STATE_MASK;
++            if (t == 0) {
++                cache[dst+1+w] = packed;
++                packed = 0;
++            }
++        }
++    }
++}
++#endif
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x;
++    const uint token = gl_WorkGroupID.x;
++    const uint head = gl_WorkGroupID.y;
++    const uint pos = positions[token];
++#if defined(SEAL_BITS)
++    if (pos >= PREFIX + LAG) {
++        seal_row(gl_WorkGroupID.z * p.cache_stride, pos-LAG, head, lane);
++    }
++#else
++    append_row(token, pos, head, lane);
++#endif
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index a905b7c..7add70b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1116,6 +1116,11 @@ void process_shaders() {
+     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
+     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
+     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
++    string_to_spv("seal_kv_store", "seal_kv_store.comp", {});
++    string_to_spv("seal_kv_encode_2", "seal_kv_store.comp", {{"SEAL_BITS", "2"}});
++    string_to_spv("seal_kv_encode_4", "seal_kv_store.comp", {{"SEAL_BITS", "4"}});
++    string_to_spv("seal_kv_attn", "seal_kv_attn.comp", {});
++    string_to_spv("seal_kv_merge", "seal_kv_merge.comp", {});
+     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index dff1f31..d0ad430 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -10,6 +10,7 @@
+ 
+ // FIXME: required here for quantization functions
+ #include "ggml-quants.h"
++#include "ggml-seal-kv.h"
+ 
+ #ifdef GGML_USE_CPU_HBM
+ #include <hbwmalloc.h>
+@@ -1118,9 +1119,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SLEEP",
+ 
+     "SIGMOID_BACK",
++    "SEAL_KV_STORE",
++    "SEAL_KV_ATTN",
++    "SEAL_KV_ENCODE",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1235,9 +1239,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sleep(x)",
+ 
+     "sigmoid_back(x)",
++    "seal_kv_store(x)",
++    "seal_kv_attn(q,k,v)",
++    "seal_kv_encode(cache)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5518,6 +5525,84 @@ struct ggml_tensor * ggml_arange(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_seal_kv_cache(
++        struct ggml_context * ctx, int64_t dim, int64_t heads, int64_t capacity, int32_t batch, int32_t bits) {
++    GGML_ASSERT((dim == 64 || dim == 128) && (bits == 2 || bits == 4));
++    GGML_ASSERT(heads > 0 && heads <= 256 && capacity > 0 && capacity <= INT32_MAX - GGML_SEAL_KV_BLOCK);
++    GGML_ASSERT(batch > 0 && batch <= GGML_SEAL_KV_MAX_BATCH);
++    const int64_t words = ggml_seal_kv_words((int32_t) dim, (int32_t) heads, (int32_t) capacity, ggml_seal_kv_ring(batch), bits);
++    GGML_ASSERT(words <= INT32_MAX / 4);
++    return ggml_new_tensor_1d(ctx, GGML_TYPE_I32, words);
++}
++
++struct ggml_tensor * ggml_seal_kv_store(
++        struct ggml_context * ctx, struct ggml_tensor * cache, struct ggml_tensor * x,
++        struct ggml_tensor * positions, int32_t ring, int32_t bits) {
++    GGML_ASSERT(cache->type == GGML_TYPE_I32 && ggml_is_contiguous(cache));
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float));
++    GGML_ASSERT(x->ne[0] == 64 || x->ne[0] == 128);
++    GGML_ASSERT(x->ne[1] > 0 && x->ne[1] <= 256 && x->ne[3] == 1);
++    GGML_ASSERT(positions->type == GGML_TYPE_I32 && ggml_is_contiguous(positions) && positions->ne[0] == x->ne[2]);
++    GGML_ASSERT(bits == 2 || bits == 4);
++    GGML_ASSERT(ring >= GGML_SEAL_KV_WINDOW + x->ne[2]);
++
++    struct ggml_tensor * result = ggml_view_tensor(ctx, cache);
++    result->op = GGML_OP_SEAL_KV_STORE;
++    result->src[0] = x;
++    result->src[1] = positions;
++    result->src[2] = cache;
++    ggml_set_op_params_i32(result, 0, ring);
++    ggml_set_op_params_i32(result, 1, bits);
++    return result;
++}
++
++struct ggml_tensor * ggml_seal_kv_encode(
++        struct ggml_context * ctx, struct ggml_tensor * cache, struct ggml_tensor * positions,
++        int32_t dim, int32_t heads, int32_t ring, int32_t bits) {
++    GGML_ASSERT(cache->type == GGML_TYPE_I32 && cache->ne[2] == 1 && cache->ne[3] == 1);
++    GGML_ASSERT(cache->nb[0] == sizeof(uint32_t) && cache->nb[1] % sizeof(uint32_t) == 0);
++    GGML_ASSERT(positions->type == GGML_TYPE_I32 && ggml_is_contiguous(positions) && ggml_is_vector(positions));
++    GGML_ASSERT(dim == 64 || dim == 128);
++    GGML_ASSERT(heads > 0 && heads <= 256 && ring >= GGML_SEAL_KV_WINDOW + positions->ne[0]);
++    GGML_ASSERT(bits == 2 || bits == 4);
++
++    struct ggml_tensor * result = ggml_view_tensor(ctx, cache);
++    result->op = GGML_OP_SEAL_KV_ENCODE;
++    result->src[0] = positions;
++    result->src[1] = cache;
++    ggml_set_op_params_i32(result, 0, dim);
++    ggml_set_op_params_i32(result, 1, heads);
++    ggml_set_op_params_i32(result, 2, ring);
++    ggml_set_op_params_i32(result, 3, bits);
++    return result;
++}
++
++struct ggml_tensor * ggml_seal_kv_attn(
++        struct ggml_context * ctx, struct ggml_tensor * q, struct ggml_tensor * k, struct ggml_tensor * v,
++        struct ggml_tensor * positions, int32_t extent, float scale) {
++    GGML_ASSERT(k->op == GGML_OP_SEAL_KV_STORE && v->op == GGML_OP_SEAL_KV_STORE);
++    GGML_ASSERT(q->type == GGML_TYPE_F32 && q->nb[0] == sizeof(float));
++    GGML_ASSERT(q->ne[3] == 1 && extent > 0 && isfinite(scale));
++    GGML_ASSERT(q->ne[0] == k->src[0]->ne[0] && q->ne[0] == v->src[0]->ne[0]);
++    GGML_ASSERT(q->ne[1] % k->src[0]->ne[1] == 0 && k->src[0]->ne[1] == v->src[0]->ne[1]);
++    GGML_ASSERT(q->ne[2] == positions->ne[0] && k->src[1] == positions && v->src[1] == positions);
++    GGML_ASSERT(ggml_get_op_params_i32(k, 0) == ggml_get_op_params_i32(v, 0));
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, q->ne[0], q->ne[1], q->ne[2]);
++    result->op = GGML_OP_SEAL_KV_ATTN;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = v;
++    result->src[3] = positions;
++    ggml_set_op_params_i32(result, 0, extent);
++    ggml_set_op_params_i32(result, 1, ggml_get_op_params_i32(k, 0));
++    ggml_set_op_params_i32(result, 2, ggml_get_op_params_i32(k, 1));
++    ggml_set_op_params_i32(result, 3, ggml_get_op_params_i32(v, 1));
++    ggml_set_op_params_i32(result, 4, (int32_t) k->src[0]->ne[1]);
++    ggml_set_op_params_f32(result, 5, scale);
++    return result;
++}
++
+ // ggml_flash_attn_ext
+ 
+ static struct ggml_tensor * ggml_flash_attn_ext_impl(
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e44..4319d3c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -13,6 +13,7 @@
+ #include "llama-ext.h"
+ #include "llama-sampler.h"
+ #include "llama.h"
++#include "../ggml/src/ggml-seal-kv.h"
+ 
+ #include <algorithm>
+ #include <cinttypes>
+@@ -319,6 +320,36 @@ llama_context::llama_context(
+     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
+ 
+     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
++    if (const char * seal = std::getenv("LLAMA_SEAL_KV")) {
++        if (std::strcmp(seal, "4:4") == 0) {
++            cparams.seal_kv = 44;
++        } else if (std::strcmp(seal, "4:2") == 0) {
++            cparams.seal_kv = 42;
++        } else if (std::strcmp(seal, "2:2") == 0) {
++            cparams.seal_kv = 22;
++        } else if (seal[0] && std::strcmp(seal, "0") != 0) {
++            throw std::runtime_error("LLAMA_SEAL_KV must be 0, 4:4, 4:2, or 2:2");
++        }
++    }
++    if (cparams.seal_kv) {
++        if ((model.arch != LLM_ARCH_LLAMA && model.arch != LLM_ARCH_QWEN3) || hparams.is_swa_any() ||
++                !cparams.causal_attn || hparams.n_pos_per_embd() != 1 || hparams.use_alibi ||
++                hparams.attn_soft_cap || cparams.n_seq_max != 1 || params.ctx_other ||
++                params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
++                params.type_k != GGML_TYPE_F16 || params.type_v != GGML_TYPE_F16) {
++            throw std::runtime_error("SealKV requires a supported causal Llama or Qwen3 model, one sequence, and default cache types");
++        }
++        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
++            const uint32_t dim = hparams.n_embd_head_k(il);
++            if ((dim != 64 && dim != 128) || dim != hparams.n_embd_head_v(il) ||
++                    hparams.n_head_kv(il) == 0 || hparams.n_head_kv(il) > 256) {
++                throw std::runtime_error("SealKV requires matching K/V heads of dimension 64 or 128");
++            }
++        }
++        cparams.n_ubatch = std::min(cparams.n_ubatch, uint32_t(GGML_SEAL_KV_MAX_BATCH));
++        cparams.auto_fa = false;
++        LLAMA_LOG_INFO("%s: SealKV K%dV%d\n", __func__, cparams.seal_kv / 10, cparams.seal_kv % 10);
++    }
+ 
+     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
+@@ -1692,6 +1723,10 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
+ }
+ 
+ void llama_context::set_causal_attn(bool value) {
++    if (cparams.seal_kv && !value) {
++        LLAMA_LOG_ERROR("%s: SealKV requires causal attention\n", __func__);
++        return;
++    }
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+     // no scheduler reserve needed because graph shapes must not depend on causal_attn, a flip only rebuilds the graph
+@@ -1888,6 +1923,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ }
+ 
+ int llama_context::encode(const llama_batch_ext & batch_inp) {
++    if (cparams.seal_kv) {
++        LLAMA_LOG_ERROR("%s: SealKV requires causal decoder evaluation\n", __func__);
++        return -1;
++    }
+     if (batch_inp.tokens.empty()) {
+         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
+         return -1;
+@@ -4236,6 +4275,10 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
+ }
+ 
+ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
++    if (cparams.seal_kv) {
++        LLAMA_LOG_ERROR("%s: SealKV is an inference cache\n", __func__);
++        return;
++    }
+     GGML_ASSERT(!opt_ctx);
+     model->hparams.n_ctx_train = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();
+     const uint32_t n_batch     = std::min(this->n_batch(),  model->hparams.n_ctx_train);
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index d1e7e12..7665336 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -12,6 +12,7 @@ struct llama_cparams {
+     uint32_t n_ctx_seq;       // context for a single sequence
+     uint32_t n_batch;
+     uint32_t n_ubatch;
++    int32_t  seal_kv = 0;
+     uint32_t n_seq_max;
+     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
+     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a..c1c6c41 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -742,6 +742,10 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
+ }
+ 
+ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
++    if (seal_positions) {
++        ggml_backend_tensor_set(seal_positions, ubatch->pos, 0, ggml_nbytes(seal_positions));
++        return;
++    }
+     // the idxs are left unallocated when the KV cache is bypassed during training
+     if (self_k_idxs && self_k_idxs->buffer) {
+         mctx->set_input_k_idxs(self_k_idxs, ubatch);
+@@ -762,6 +766,10 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+ 
+     this->mctx = mctx;
+ 
++    if (seal_positions) {
++        return seal_positions->ne[0] == params.ubatch.n_tokens && seal_extent == mctx->get_n_kv();
++    }
++
+     bool res = true;
+ 
+     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
+@@ -3465,6 +3473,14 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+ 
+     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
+ 
++    if (mctx_cur->has_seal_kv()) {
++        inp->seal_positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
++        ggml_set_name(inp->seal_positions, "seal_kv_positions");
++        ggml_set_input(inp->seal_positions);
++        inp->seal_extent = mctx_cur->get_n_kv();
++        return inp;
++    }
++
+     {
+         GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
+ 
+@@ -3484,6 +3500,9 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
+     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
+ 
+     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
++    if (inp->seal_positions) {
++        inp->seal_batches = mctx_cur->prepare_seal_kv(ctx0, gf, inp->seal_positions);
++    }
+ 
+     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
+ }
+@@ -3521,6 +3540,20 @@ ggml_tensor * llm_graph_context::build_attn(
+             int       il) const {
+     GGML_ASSERT(v_mla == nullptr);
+ 
++    if (inp->seal_positions) {
++        GGML_ASSERT(kq_b == nullptr && sinks == nullptr);
++        auto * cur = inp->mctx->seal_attn(ctx0, q_cur, k_cur, v_cur, inp->seal_positions, inp->seal_batches, kq_scale, il);
++        cb(cur, "kqv_out", il);
++        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2]);
++        if (wo) {
++            cur = build_lora_mm(wo, cur);
++        }
++        if (wo_b) {
++            cur = ggml_add(ctx0, cur, wo_b);
++        }
++        return cur;
++    }
++
+     if (inp->self_k_rot[il]) {
+         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
+         k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399..a3a41c8 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -427,6 +427,9 @@ public:
+ 
+     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
+     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
++    ggml_tensor * seal_positions = nullptr;
++    std::vector<ggml_tensor *> seal_batches;
++    uint32_t seal_extent = 0;
+ 
+     llm_attn_mask self_attn_mask;
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 80742ed..65d2600 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -4,8 +4,10 @@
+ #include "llama-io.h"
+ #include "llama-model.h"
+ #include "llama-context.h"
++#include "../ggml/src/ggml-seal-kv.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cassert>
+ #include <cmath>
+ #include <cstring>
+@@ -80,13 +82,16 @@ llama_kv_cache::llama_kv_cache(
+     const  layer_reuse_cb & reuse,
+     const  layer_share_cb & share,
+                const char * name_tag,
+-                     bool   is_indexer) :
++                     bool   is_indexer,
++                  int32_t   seal_kv,
++                  int32_t   seal_batch) :
+     model(model), hparams(hparams), v_trans(v_trans),
+     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
+     other(static_cast<llama_kv_cache *>(mem_other)),
+     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
+-    v_cells(*v_cells_impl) {
++    v_cells(*v_cells_impl),
++    seal_kv(seal_kv), seal_ring(ggml_seal_kv_ring(seal_batch)) {
+ 
+     // shared cells view the source cache's K/V tensors, so the cell count
+     // follows the source allocation: a fitted target can be smaller than the
+@@ -109,6 +114,16 @@ llama_kv_cache::llama_kv_cache(
+     };
+     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+ 
++    struct seal_group {
++        ggml_backend_buffer_type_t buft;
++        ggml_backend_dev_t dev;
++        int32_t dim;
++        int32_t heads;
++        int32_t bits;
++        std::vector<std::pair<size_t, bool>> members;
++    };
++    std::vector<seal_group> seal_groups;
++
+     // create a context for each buffer type
+     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+         auto it = ctx_map.find(buft);
+@@ -213,8 +228,9 @@ llama_kv_cache::llama_kv_cache(
+ 
+         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+ 
++        ggml_backend_dev_t dev = nullptr;
+         if (offload) {
+-            auto * dev = model.dev_layer(il);
++            dev = model.dev_layer(il);
+             buft = ggml_backend_dev_buffer_type(dev);
+ 
+             dev_name = ggml_backend_dev_name(dev);
+@@ -230,16 +246,38 @@ llama_kv_cache::llama_kv_cache(
+         const bool has_k = true;
+         const bool has_v = !is_mla;
+ 
+-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
++        ggml_tensor * k = nullptr;
++        ggml_tensor * v = nullptr;
++        if (seal_kv) {
++            const int32_t dim = hparams.n_embd_head_k(il);
++            const int32_t heads = hparams.n_head_kv(il);
++            for (bool value : {false, true}) {
++                const int32_t bits = value ? seal_kv % 10 : seal_kv / 10;
++                auto group = std::find_if(seal_groups.begin(), seal_groups.end(), [&](const seal_group & g) {
++                    return g.buft == buft && g.dim == dim && g.heads == heads && g.bits == bits;
++                });
++                if (group == seal_groups.end()) {
++                    seal_groups.push_back({buft, dev, dim, heads, bits, {}});
++                    group = seal_groups.end() - 1;
++                }
++                group->members.emplace_back(layers.size(), value);
++            }
++        } else {
++            k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
++            v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
++        }
+ 
+-        has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
+-        has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
++        if (k) {
++            ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
++        }
++        if (v) {
++            ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
++        }
+ 
+         std::vector<ggml_tensor *> k_stream;
+         std::vector<ggml_tensor *> v_stream;
+ 
+-        for (uint32_t s = 0; s < n_stream; ++s) {
++        for (uint32_t s = 0; s < n_stream && !seal_kv; ++s) {
+             k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+         }
+@@ -249,6 +287,41 @@ llama_kv_cache::llama_kv_cache(
+         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+     }
+ 
++    for (const auto & group : seal_groups) {
++        auto * ctx = ctx_for_buft(group.buft);
++        const int64_t words = ggml_seal_kv_words(group.dim, group.heads, kv_size, seal_ring, group.bits);
++        if (words <= 0 || words > INT32_MAX / int32_t(sizeof(uint32_t))) {
++            throw std::runtime_error("SealKV cache entry is too large");
++        }
++        const size_t alignment = std::max(alignof(uint32_t), ggml_backend_buft_get_alignment(group.buft));
++        const size_t stride = GGML_PAD(size_t(words) * sizeof(uint32_t), alignment);
++        // Keep batched views within the minimum Vulkan storage-buffer range.
++        const size_t max_bytes = std::min<size_t>(128u << 20, ggml_backend_buft_get_max_size(group.buft));
++        const size_t limit = std::max<size_t>(1, max_bytes / stride);
++        for (size_t first = 0; first < group.members.size(); first += limit) {
++            const size_t count = std::min(limit, group.members.size() - first);
++            auto * arena = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, stride / sizeof(uint32_t), count);
++            ggml_format_name(arena, "seal_kv_batch_%zu", seal_batches.size());
++            if (group.dev && ggml_backend_dev_type(group.dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                ggml_tensor probe = *arena;
++                probe.op = GGML_OP_SEAL_KV_ENCODE;
++                if (!ggml_backend_dev_supports_op(group.dev, &probe)) {
++                    throw std::runtime_error(std::string("SealKV is unavailable on ") +
++                            ggml_backend_dev_name(group.dev) + "; use --no-kv-offload for the CPU cache");
++                }
++            }
++            seal_batch_ids.emplace(arena, seal_batches.size());
++            seal_batches.push_back({arena, group.dim, group.heads, group.bits});
++            for (size_t i = 0; i < count; ++i) {
++                const auto & member = group.members[first + i];
++                auto & layer = layers[member.first];
++                auto *& tensor = member.second ? layer.v : layer.k;
++                tensor = ggml_view_1d(ctx, arena, words, stride * i);
++                ggml_format_name(tensor, "cache_%s%c_l%d", name_tag, member.second ? 'v' : 'k', layer.il);
++            }
++        }
++    }
++
+     if (reuse) {
+         LLAMA_LOG_DEBUG("%s: reusing layers:\n", __func__);
+ 
+@@ -451,6 +524,13 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+         p1 = std::numeric_limits<llama_pos>::max();
+     }
+ 
++    if (seal_kv && seq_id <= 0) {
++        const llama_pos end = v_cells[0].seq_pos_max(0) + 1;
++        if (p0 < end && p0 < p1 && (p1 < end || (p0 > GGML_SEAL_KV_PREFIX && ggml_seal_kv_boundary(p0) < end - seal_ring))) {
++            return false;
++        }
++    }
++
+     if (seq_id >= 0) {
+         auto & cells = v_cells[seq_to_stream[seq_id]];
+         auto & head  = v_heads[seq_to_stream[seq_id]];
+@@ -492,6 +572,12 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+ }
+ 
+ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
++    if (seal_kv) {
++        if (seq_id_src != seq_id_dst) {
++            LLAMA_LOG_ERROR("%s: SealKV supports only sequence 0\n", __func__);
++        }
++        return;
++    }
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+         return;
+@@ -611,6 +697,12 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+ }
+ 
+ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
++    if (seal_kv) {
++        if (shift != 0) {
++            LLAMA_LOG_ERROR("%s: SealKV requires fixed token positions\n", __func__);
++        }
++        return;
++    }
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+         return;
+@@ -661,6 +753,12 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
+ }
+ 
+ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
++    if (seal_kv) {
++        if (d != 1) {
++            LLAMA_LOG_ERROR("%s: SealKV requires fixed token positions\n", __func__);
++        }
++        return;
++    }
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+         return;
+@@ -933,6 +1031,25 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+ }
+ 
+ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
++    if (seal_kv) {
++        const llama_pos start = v_cells[0].seq_pos_max(0) + 1;
++        if (ubatch.n_seqs_unq != 1 || ubatch.seq_id_unq[0] != 0 || ubatch.n_pos != 1 ||
++                ubatch.attn_scope || ubatch.span || uint64_t(start) + ubatch.n_tokens > get_size()) {
++            return {};
++        }
++        slot_info result;
++        result.s0 = result.s1 = 0;
++        result.strm = {0};
++        result.idxs.resize(1);
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            if (ubatch.pos[i] != start + int32_t(i) || ubatch.n_seq_id[i] != 1) {
++                LLAMA_LOG_ERROR("%s: SealKV requires contiguous append-only positions in sequence 0\n", __func__);
++                return {};
++            }
++            result.idxs[0].push_back(ubatch.pos[i]);
++        }
++        return result;
++    }
+ 
+     if (debug > 0) {
+         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+@@ -1242,6 +1359,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+ }
+ 
+ bool llama_kv_cache::get_can_shift() const {
++    if (seal_kv) {
++        return false;
++    }
+     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
+     if (model.arch == LLM_ARCH_STEP35) {
+         return false;
+@@ -1329,6 +1449,31 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+     return result;
+ }
+ 
++std::vector<ggml_tensor *> llama_kv_cache::prepare_seal_kv(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * positions,
++        uint32_t extent) const {
++    std::vector<ggml_tensor *> batches;
++    batches.reserve(seal_batches.size());
++    for (const auto & batch : seal_batches) {
++        auto * cache = batch.cache;
++        if (extent > GGML_SEAL_KV_PREFIX + GGML_SEAL_KV_LAG) {
++            cache = ggml_seal_kv_encode(ctx, cache, positions, batch.dim, batch.heads, seal_ring, batch.bits);
++            ggml_build_forward_expand(graph, cache);
++        }
++        batches.push_back(cache);
++    }
++    return batches;
++}
++
++ggml_tensor * llama_kv_cache::seal_attn(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
++        ggml_tensor * positions, const std::vector<ggml_tensor *> & batches, int32_t extent, float scale, int32_t il) const {
++    const auto & layer = layers.at(map_layer_ids.at(il));
++    auto * k_cache = ggml_view_1d(ctx, batches.at(seal_batch_ids.at(layer.k->view_src)), layer.k->ne[0], layer.k->view_offs);
++    auto * v_cache = ggml_view_1d(ctx, batches.at(seal_batch_ids.at(layer.v->view_src)), layer.v->ne[0], layer.v->view_offs);
++    k = ggml_seal_kv_store(ctx, k_cache, k, positions, seal_ring, seal_kv / 10);
++    v = ggml_seal_kv_store(ctx, v_cache, v, positions, seal_ring, seal_kv % 10);
++    return ggml_seal_kv_attn(ctx, q, k, v, positions, extent, scale);
++}
++
+ uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
+     if (ubatch.n_seqs_unq == 1) {
+         return 1;
+@@ -2364,6 +2509,37 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
+     return gf;
+ }
+ 
++void llama_kv_cache::seal_state_ranges(uint32_t count,
++        const std::function<void(ggml_tensor *, size_t, size_t)> & visit) const {
++    const uint32_t dense_slots = GGML_SEAL_KV_PREFIX + seal_ring;
++    const int32_t max_sealed = ggml_seal_kv_boundary(get_size()) - GGML_SEAL_KV_PREFIX;
++    const int32_t coded = std::clamp(int32_t(count) - GGML_SEAL_KV_PREFIX - GGML_SEAL_KV_LAG, 0, max_sealed);
++    for (const auto & layer : layers) {
++        const int32_t dim = hparams.n_embd_head_k(layer.il);
++        const size_t heads = hparams.n_head_kv(layer.il);
++        for (int role = 0; role < 2; ++role) {
++            ggml_tensor * tensor = role == 0 ? layer.k : layer.v;
++            const int32_t bits = role == 0 ? seal_kv / 10 : seal_kv % 10;
++            const size_t dense_stride = heads * (dim / 2) * sizeof(uint32_t);
++            const size_t record_size = ggml_seal_kv_block_words(dim, bits) * sizeof(uint32_t);
++            const size_t full_bytes = coded / GGML_SEAL_KV_BLOCK * heads * record_size;
++            const size_t dense_bytes = dense_slots * dense_stride;
++            visit(tensor, 0, std::min(dense_slots, count) * dense_stride);
++            if (full_bytes > 0) {
++                visit(tensor, dense_bytes, full_bytes);
++            }
++            if (const int32_t rows = coded % GGML_SEAL_KV_BLOCK) {
++                const size_t partial = (ggml_seal_kv_mean_words(dim) + rows * (1 + ggml_seal_kv_code_words(dim, bits))) * sizeof(uint32_t);
++                for (size_t head = 0; head < heads; ++head) {
++                    visit(tensor, dense_bytes + full_bytes + head * record_size, partial);
++                }
++            }
++        }
++    }
++}
++
++static constexpr uint32_t seal_state_magic = 0x534b5601;
++
+ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+@@ -2374,6 +2550,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+         return;
+     }
+ 
++    if (seal_kv) {
++        const uint32_t header[] = { seal_state_magic, uint32_t(seal_kv), uint32_t(seal_ring), get_size(), uint32_t(layers.size()) };
++        io.write(header, sizeof(header));
++    }
+     io.write(&n_stream, sizeof(n_stream));
+ 
+     for (uint32_t s = 0; s < n_stream; ++s) {
+@@ -2432,7 +2612,13 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+         }
+ 
+         state_write_meta(io, cr, seq_id);
+-        state_write_data(io, cr);
++        if (seal_kv) {
++            seal_state_ranges(cell_count, [&](ggml_tensor * t, size_t offset, size_t size) {
++                io.write_tensor(t, offset, size);
++            });
++        } else {
++            state_write_data(io, cr);
++        }
+     }
+ }
+ 
+@@ -2455,6 +2641,15 @@ const slot_info_vec_t *   sinfos_in) {
+         return;
+     }
+ 
++    if (seal_kv) {
++        const std::array<uint32_t, 5> expected{seal_state_magic, uint32_t(seal_kv), uint32_t(seal_ring), get_size(), uint32_t(layers.size())};
++        std::array<uint32_t, 5> header{};
++        io.read(header.data(), sizeof(header));
++        if (header != expected || seq_id > 0 || sinfos_in) {
++            throw std::runtime_error("incompatible SealKV cache state");
++        }
++    }
++
+     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
+     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+ 
+@@ -2481,6 +2676,9 @@ const slot_info_vec_t *   sinfos_in) {
+     for (uint32_t s = 0; s < n_stream; ++s) {
+         uint32_t cell_count;
+         io.read(&cell_count, sizeof(cell_count));
++        if (seal_kv && cell_count > get_size()) {
++            throw std::runtime_error("SealKV state exceeds the cache capacity");
++        }
+ 
+         if (cell_count == 0) {
+             // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
+@@ -2494,11 +2692,16 @@ const slot_info_vec_t *   sinfos_in) {
+ 
+         slot_info sinfo;
+ 
+-        bool res = true;
+-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+-
++        bool res = false;
+         try {
+-            res = res && state_read_data(io, strm, cell_count, sinfo);
++            res = state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
++            if (res && seal_kv) {
++                seal_state_ranges(cell_count, [&](ggml_tensor * t, size_t offset, size_t size) {
++                    io.read_tensor(t, offset, size);
++                });
++            } else if (res) {
++                res = state_read_data(io, strm, cell_count, sinfo);
++            }
+         } catch (...) {
+             res = false;
+         }
+@@ -2789,6 +2992,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+             io.read(&pos,      sizeof(pos));
+             io.read(&n_seq_id, sizeof(n_seq_id));
+ 
++            if (seal_kv && (pos != int32_t(i) || n_seq_id != 1)) {
++                return false;
++            }
++
+             cells.pos_set(i, pos);
+ 
+             if (has_cell_ext()) {
+@@ -3026,6 +3233,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
+ 
+ // the cleared ranges mirror the write pattern of state_read_data() - keep both in sync
+ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo) {
++    if (seal_kv) {
++        clear(false);
++        return;
++    }
+     if (seq_id == -1) {
+         clear(true);
+         return;
+@@ -3191,6 +3402,15 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
+     return n_kv_rows;
+ }
+ 
++std::vector<ggml_tensor *> llama_kv_cache_context::prepare_seal_kv(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * positions) const {
++    return kv->prepare_seal_kv(ctx, graph, positions, n_kv);
++}
++
++ggml_tensor * llama_kv_cache_context::seal_attn(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
++        ggml_tensor * positions, const std::vector<ggml_tensor *> & batches, float scale, int32_t il) const {
++    return kv->seal_attn(ctx, q, k, v, positions, batches, n_kv, scale, il);
++}
++
+ ggml_type llama_kv_cache_context::type_k() const {
+     return kv->type_k();
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index acff46e..36be795 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -5,6 +5,7 @@
+ #include "llama-kv-cells.h"
+ #include "llama-memory.h"
+ 
++#include <functional>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -116,7 +117,9 @@ public:
+         // a model can hold more than one cache, so the tensor names have to stay unique
+                  const char *   name_tag = "",
+         // lightning indexer keys are rotated with the indexer RoPE parameters
+-                       bool   is_indexer = false);
++                       bool   is_indexer = false,
++                    int32_t   seal_kv = 0,
++                    int32_t   seal_batch = 0);
+ 
+     ~llama_kv_cache() = default;
+ 
+@@ -193,6 +196,11 @@ public:
+     //
+ 
+     uint32_t get_n_kv(const slot_info & sinfo) const;
++    bool has_seal_kv() const { return seal_kv != 0; }
++    std::vector<ggml_tensor *> prepare_seal_kv(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * positions,
++            uint32_t extent) const;
++    ggml_tensor * seal_attn(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
++            ggml_tensor * positions, const std::vector<ggml_tensor *> & batches, int32_t extent, float scale, int32_t il) const;
+ 
+     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
+     // the ubatch splits into n_slices groups of tokens with one sequence each
+@@ -347,6 +355,17 @@ private:
+     stream_copy_info sc_info;
+ 
+     std::vector<kv_layer> layers;
++    const int32_t seal_kv;
++    const int32_t seal_ring;
++    struct seal_cache_batch {
++        ggml_tensor * cache;
++        int32_t dim;
++        int32_t heads;
++        int32_t bits;
++    };
++    std::vector<seal_cache_batch> seal_batches;
++    std::unordered_map<const ggml_tensor *, size_t> seal_batch_ids;
++    void seal_state_ranges(uint32_t count, const std::function<void(ggml_tensor *, size_t, size_t)> & visit) const;
+ 
+     // model layer id -> KV cache layer id
+     std::unordered_map<int32_t, int32_t> map_layer_ids;
+@@ -428,6 +447,10 @@ public:
+ 
+     uint32_t get_n_kv() const;
+     uint32_t get_n_kv_rows() const;
++    bool has_seal_kv() const { return kv->has_seal_kv(); }
++    std::vector<ggml_tensor *> prepare_seal_kv(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * positions) const;
++    ggml_tensor * seal_attn(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
++            ggml_tensor * positions, const std::vector<ggml_tensor *> & batches, float scale, int32_t il) const;
+ 
+     ggml_type type_k() const;
+     ggml_type type_v() const;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 83c9f94..78a1ee4 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3049,6 +3049,11 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+ }
+ 
+ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
++    if (cparams.seal_kv) {
++        return new llama_kv_cache(*this, params.no_alloc, hparams, params.type_k, params.type_v,
++                false, cparams.offload_kqv, cparams.kv_unified, cparams.n_ctx_seq, cparams.n_seq_max,
++                0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr, "", false, cparams.seal_kv, cparams.n_ubatch);
++    }
+     llama_memory_i * res;
+ 
+     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index e15eabe..be1f44f 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -19,6 +19,7 @@
+ #include "ggml-alloc.h"
+ #include "ggml-backend.h"
+ #include "ggml-cpp.h"
++#include "../ggml/src/ggml-seal-kv.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -10451,6 +10452,90 @@ struct test_leaky_relu : public test_case {
+     }
+ };
+ 
++// GGML_OP_SEAL_KV_STORE, GGML_OP_SEAL_KV_ENCODE and GGML_OP_SEAL_KV_ATTN
++struct test_seal_kv : public test_case {
++    const int dim;
++    const int k_bits;
++    const int v_bits;
++    const int tokens;
++    const bool attention;
++    std::vector<ggml_tensor *> positions;
++
++    test_seal_kv(int dim, int k_bits, int v_bits, int tokens, bool attention = true)
++        : dim(dim), k_bits(k_bits), v_bits(v_bits), tokens(tokens), attention(attention) {}
++
++    std::string vars() override {
++        return VARS_TO_STR4(dim, k_bits, v_bits, tokens);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        constexpr int step = 64;
++        constexpr int ring = GGML_SEAL_KV_WINDOW + step;
++        constexpr int heads = 2;
++        const bool batched = attention && k_bits == v_bits;
++        const int64_t words = ggml_seal_kv_words(dim, heads, tokens, ring, k_bits);
++        ggml_tensor * arena = batched ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, (words+63)/64*64, 2) : nullptr;
++        ggml_tensor * k = batched ? nullptr : ggml_seal_kv_cache(ctx, dim, heads, tokens, step, k_bits);
++        ggml_tensor * v = batched || !attention ? nullptr : ggml_seal_kv_cache(ctx, dim, heads, tokens, step, v_bits);
++        int n = 0;
++        positions.clear();
++        for (int start = 0; start < tokens; start += step) {
++            n = std::min(step, tokens - start);
++            ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
++            positions.push_back(pos);
++            if (batched) {
++                auto * ready = ggml_seal_kv_encode(ctx, arena, pos, dim, heads, ring, k_bits);
++                // Keep the writes from the preceding microbatch ahead of the next encode.
++                ready->src[2] = k;
++                ready->src[3] = v;
++                k = ggml_view_1d(ctx, ready, words, 0);
++                v = ggml_view_1d(ctx, ready, words, arena->nb[1]);
++            } else if (attention) {
++                k = ggml_seal_kv_encode(ctx, k, pos, dim, heads, ring, k_bits);
++                v = ggml_seal_kv_encode(ctx, v, pos, dim, heads, ring, v_bits);
++            }
++            ggml_tensor * k_cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, heads, n);
++            k = ggml_seal_kv_store(ctx, k, k_cur, pos, ring, k_bits);
++            if (attention) {
++                ggml_tensor * v_cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, heads, n);
++                v = ggml_seal_kv_store(ctx, v, v_cur, pos, ring, v_bits);
++            }
++        }
++        if (!attention) {
++            return k;
++        }
++        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, heads * 3, n);
++        return ggml_seal_kv_attn(ctx, q, k, v, positions.back(), tokens, 1.0f / std::sqrt(float(dim)));
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) {
++                continue;
++            }
++            if (t->type == GGML_TYPE_I32) {
++                ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
++            } else {
++                init_tensor_uniform(t, -1.0f, 1.0f);
++            }
++        }
++        int32_t start = 0;
++        for (ggml_tensor * pos : positions) {
++            std::vector<int32_t> indices(pos->ne[0]);
++            for (auto & index : indices) {
++                index = start++;
++            }
++            ggml_backend_tensor_set(pos, indices.data(), 0, ggml_nbytes(pos));
++        }
++    }
++};
++
+ // GGML_OP_FLASH_ATTN_EXT
+ struct test_flash_attn_ext : public test_case {
+     const int64_t hsk; // K head size
+@@ -12291,6 +12376,12 @@ static const ggml_type other_types[] = {
+ // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
++
++    test_cases.emplace_back(new test_seal_kv(64, 4, 4, 32, false));
++    test_cases.emplace_back(new test_seal_kv(64, 4, 4, 65));
++    test_cases.emplace_back(new test_seal_kv(64, 4, 4, 513));
++    test_cases.emplace_back(new test_seal_kv(128, 4, 2, 449));
++    test_cases.emplace_back(new test_seal_kv(128, 2, 2, 529));
+     std::default_random_engine rng(0);
+ 
+     // unary ops
