@@ -1,0 +1,58 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "seal_kv_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Partial { float partial[]; };
+layout(binding = 1) writeonly buffer Output { float output_values[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint splits;
+} p;
+
+shared float weights[128];
+shared float values[128];
+shared float denominator;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint stride = p.dim + 2;
+    uint base = row * p.splits * stride;
+    if (lane == 0) {
+        float m = uintBitsToFloat(0xff800000u);
+        for (uint s = 0; s < p.splits; ++s) {
+            m = max(m, partial[base+s*stride+p.dim]);
+        }
+        float z = 0.0;
+        for (uint s = 0; s < p.splits; ++s) {
+            float w = exp(partial[base+s*stride+p.dim] - m);
+            weights[s] = w;
+            z += w * partial[base+s*stride+p.dim+1];
+        }
+        denominator = z;
+    }
+    barrier();
+
+    float total = 0.0;
+    if (lane < p.dim) {
+        for (uint s = 0; s < p.splits; ++s) {
+            total += weights[s] * partial[base+s*stride+lane];
+        }
+    }
+    values[lane] = total * rotation_sign(lane, p.dim);
+    barrier();
+    for (uint step = 1; step < p.dim; step *= 2) {
+        float a = values[lane];
+        float b = values[lane ^ step];
+        barrier();
+        values[lane] = (lane & step) == 0 ? a + b : b - a;
+        barrier();
+    }
+    if (lane < p.dim) {
+        output_values[row*p.dim + lane] = values[lane] * rotation_scale(p.dim) / denominator;
+    }
+}

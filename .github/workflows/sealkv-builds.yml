@@ -1,0 +1,64 @@
+name: SealKV builds
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cpu, vulkan, cuda]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Vulkan SDK
+        if: matrix.backend == 'vulkan'
+        shell: pwsh
+        run: |
+          curl.exe -L -o "$env:RUNNER_TEMP/vulkan.exe" "https://sdk.lunarg.com/sdk/download/1.4.357.0/windows/vulkansdk-windows-X64-1.4.357.0.exe"
+          & "$env:RUNNER_TEMP/vulkan.exe" --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "VULKAN_SDK=C:\VulkanSDK\1.4.357.0" >> $env:GITHUB_ENV
+          "C:\VulkanSDK\1.4.357.0\Bin" >> $env:GITHUB_PATH
+      - name: Install CUDA
+        if: matrix.backend == 'cuda'
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '12.4'
+          cuda_arch: x64
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          $options = @('-DGGML_NATIVE=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=OFF')
+          if ('${{ matrix.backend }}' -eq 'vulkan') { $options += '-DGGML_VULKAN=ON' }
+          if ('${{ matrix.backend }}' -eq 'cuda') { $options += '-DGGML_CUDA=ON', '-DGGML_CUDA_CCCL_VERSION=v3.4.3', '-DCMAKE_CUDA_ARCHITECTURES=75;86;89' }
+          cmake -S . -B build -A x64 $options
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel 2 --target llama-cli llama-server llama-bench
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ('${{ matrix.backend }}' -eq 'cuda') { Copy-Item "$env:CUDA_PATH/bin/cudart64_12.dll", "$env:CUDA_PATH/bin/cublas64_12.dll", "$env:CUDA_PATH/bin/cublasLt64_12.dll" build/bin/Release/ }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealkv-windows-${{ matrix.backend }}
+          path: build/bin/Release/
+          if-no-files-found: error
+
+  metal:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build --parallel 3 --target llama-cli llama-server llama-bench
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealkv-macos-arm64-metal
+          path: build/bin/
+          if-no-files-found: error

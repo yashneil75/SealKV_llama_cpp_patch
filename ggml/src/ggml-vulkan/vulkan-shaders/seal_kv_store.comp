@@ -1,0 +1,244 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "seal_kv_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(SEAL_BITS)
+layout(binding = 0) readonly buffer Positions { uint positions[]; };
+layout(binding = 1) buffer Cache { uint cache[]; };
+layout(push_constant) uniform Params {
+    uint dim;
+    uint heads;
+    uint ring;
+    uint capacity_words;
+    uint cache_stride;
+} p;
+#else
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer Positions { uint positions[]; };
+layout(binding = 2) writeonly buffer Cache { uint cache[]; };
+layout(push_constant) uniform Params {
+    uint dim;
+    uint heads;
+    uint ring;
+    uint stride_head;
+    uint stride_token;
+    uint x_offset;
+} p;
+#endif
+
+shared float features[128];
+
+#if defined(SEAL_BITS)
+const uint BITS = SEAL_BITS;
+const uint ALPHABET = 1u << BITS;
+const uint STATES = 1024 / ALPHABET;
+const uint STATE_MASK = STATES - 1;
+const uint SYMBOLS_PER_WORD = 32 / BITS;
+const uint LANES = 128;
+const uint STATES_PER_LANE = (STATES + LANES - 1) / LANES;
+const float INF = uintBitsToFloat(0x7f800000u);
+
+shared float reduction[128];
+shared float costs[2][STATES];
+shared float book[1024];
+shared uint choices[STATES * 128 / SYMBOLS_PER_WORD];
+shared uint boundary_state;
+
+float load_dense(uint base, uint d) {
+    return bf16_float(cache[base + d/2] >> (16 * (d & 1)));
+}
+
+uint cost_index(uint s) {
+    return (s & (ALPHABET-1)) * (STATES/ALPHABET) + (s >> BITS);
+}
+
+#else
+void append_row(uint token, uint pos, uint head, uint lane) {
+    features[lane] = lane < p.dim ? x[p.x_offset + token*p.stride_token + head*p.stride_head + lane] : 0.0;
+    barrier();
+    for (uint stride = 1; stride < p.dim; stride *= 2) {
+        float a = features[lane];
+        float b = features[lane ^ stride];
+        barrier();
+        features[lane] = (lane & stride) == 0 ? a + b : b - a;
+        barrier();
+    }
+    if (2 * lane < p.dim) {
+        uint lo = 2 * lane;
+        float scale = rotation_scale(p.dim);
+        uint a = float_bf16(features[lo] * scale * rotation_sign(lo, p.dim));
+        uint b = float_bf16(features[lo+1] * scale * rotation_sign(lo+1, p.dim));
+        cache[dense_offset(pos, head, p.dim, p.heads, p.ring) + lane] = a | (b << 16);
+    }
+}
+#endif
+
+#if defined(SEAL_BITS)
+void seal_row(uint cache_base, uint pos, uint head, uint lane) {
+    uint block_start = pos - (pos - PREFIX) % BLOCK;
+    uint record = sealed_offset(pos, head, p.dim, p.heads, p.ring, BITS);
+    if (record + block_words(p.dim, BITS) > p.capacity_words) {
+        return;
+    }
+    record += cache_base;
+
+    float mean = 0.0;
+    if (lane < p.dim) {
+        for (uint i = 0; i < BLOCK; ++i) {
+            mean += load_dense(cache_base + dense_offset(block_start+i, head, p.dim, p.heads, p.ring), lane);
+        }
+        mean /= float(BLOCK);
+    }
+    reduction[lane] = abs(mean);
+    barrier();
+    for (uint stride = LANES/2; stride != 0; stride >>= 1) {
+        if (lane < stride) {
+            reduction[lane] = max(reduction[lane], reduction[lane+stride]);
+        }
+        barrier();
+    }
+    uint mean_scale = float_bf16(reduction[0] / 7.0);
+    float ms = bf16_float(mean_scale);
+    barrier();
+    int code = int(clamp(roundEven(mean / max(ms, 1e-30)), -8.0, 7.0));
+    if (pos == block_start) {
+        features[lane] = float(code + 8);
+        barrier();
+        if (lane < p.dim/8) {
+            uint packed = 0;
+            for (uint d = 0; d < 8; ++d) {
+                packed |= uint(features[8*lane + d]) << (4*d);
+            }
+            cache[record + 1 + lane] = packed;
+        }
+        if (lane == 0) {
+            cache[record] = mean_scale;
+        }
+        barrier();
+    }
+
+    float e = lane < p.dim ? load_dense(cache_base + dense_offset(pos, head, p.dim, p.heads, p.ring), lane) - float(code)*ms : 0.0;
+    features[lane] = e;
+    barrier();
+    for (uint stride = LANES/2; stride != 0; stride >>= 1) {
+        if (lane < stride) {
+            features[lane] += features[lane+stride];
+        }
+        barrier();
+    }
+    float avg = features[0] / float(p.dim);
+    float centered = lane < p.dim ? e - avg : 0.0;
+    reduction[lane] = centered*centered;
+    barrier();
+    for (uint stride = LANES/2; stride != 0; stride >>= 1) {
+        if (lane < stride) {
+            reduction[lane] += reduction[lane+stride];
+        }
+        barrier();
+    }
+    float rho = sqrt(max(reduction[0] / float(p.dim), 1e-24));
+    barrier();
+    features[lane] = unpackHalf2x16(packHalf2x16(vec2(clamp(e * (2.0/rho), -65504.0, 65504.0), 0.0))).x;
+    for (uint w = lane; w < 1024; w += LANES) {
+        book[w] = cptc_value(w);
+    }
+    if (lane == 0) {
+        boundary_state = 0;
+    }
+    barrier();
+
+    // Pick a boundary from its two neighboring windows, then solve the closed path.
+    for (uint pass = 0; pass < 3; ++pass) {
+        bool close = pass == 2;
+        bool reverse = pass == 1;
+        uint steps = close ? p.dim : GGML_SEAL_KV_BOUNDARY_STEPS;
+        for (uint s = lane; s < STATES; s += LANES) {
+            costs[0][cost_index(s)] = !close || s == boundary_state ? 0.0 : INF;
+        }
+        uint history[STATES_PER_LANE];
+        for (uint s = 0; s < STATES_PER_LANE; ++s) {
+            history[s] = 0;
+        }
+        barrier();
+        for (uint step = 0; step < steps; ++step) {
+            uint d = close ? step : reverse ? steps - 1 - step : p.dim - steps + step;
+            uint read_plane = step & 1;
+            for (uint s = lane; s < STATES; s += LANES) {
+                precise float best = INF;
+                uint symbol = 0;
+                [[unroll]] for (uint c = 0; c < ALPHABET; ++c) {
+                    uint w = reverse ? s + c * STATES : s * ALPHABET + c;
+                    uint neighbor = reverse ? w >> BITS : w & STATE_MASK;
+                    precise float diff = features[d] - book[w];
+                    precise float error = costs[read_plane][cost_index(neighbor)] + diff*diff;
+                    if (error < best) {
+                        best = error;
+                        symbol = c;
+                    }
+                }
+                costs[1-read_plane][cost_index(s)] = best;
+                if (close) {
+                    uint t = d % SYMBOLS_PER_WORD;
+                    history[s/LANES] |= symbol << (t*BITS);
+                    if (t == SYMBOLS_PER_WORD - 1) {
+                        choices[(d/SYMBOLS_PER_WORD)*STATES + s] = history[s/LANES];
+                        history[s/LANES] = 0;
+                    }
+                }
+            }
+            barrier();
+        }
+        if (pass == 0) {
+            for (uint s = lane; s < STATES; s += LANES) {
+                choices[s] = floatBitsToUint(costs[0][cost_index(s)]);
+            }
+        } else if (reverse && lane == 0) {
+            float best = INF;
+            for (uint s = 0; s < STATES; ++s) {
+                float value = uintBitsToFloat(choices[s]) + costs[0][cost_index(s)];
+                if (value < best) {
+                    best = value;
+                    boundary_state = s;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (lane == 0) {
+        uint dst = record + mean_words(p.dim) + (pos - block_start) * residual_words(p.dim, BITS);
+        cache[dst] = float_bf16(rho * 0.5);
+        uint packed = 0;
+        uint s = boundary_state;
+        for (int d = int(p.dim)-1; d >= 0; --d) {
+            uint w = uint(d)/SYMBOLS_PER_WORD;
+            uint t = uint(d)%SYMBOLS_PER_WORD;
+            uint symbol = (choices[w*STATES+s] >> (t*BITS)) & (ALPHABET-1);
+            packed |= symbol << (t*BITS);
+            s = ((s << BITS) | symbol) & STATE_MASK;
+            if (t == 0) {
+                cache[dst+1+w] = packed;
+                packed = 0;
+            }
+        }
+    }
+}
+#endif
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint token = gl_WorkGroupID.x;
+    const uint head = gl_WorkGroupID.y;
+    const uint pos = positions[token];
+#if defined(SEAL_BITS)
+    if (pos >= PREFIX + LAG) {
+        seal_row(gl_WorkGroupID.z * p.cache_stride, pos-LAG, head, lane);
+    }
+#else
+    append_row(token, pos, head, lane);
+#endif
+}
