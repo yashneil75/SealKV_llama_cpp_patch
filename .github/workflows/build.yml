@@ -1,0 +1,977 @@
+name: Build
+
+# Takes the newest llama.cpp build tag (or the ref given on manual runs),
+# applies patches/sealkv.patch and builds release packages for every backend.
+# Toolkit versions follow llama.cpp/.github/workflows/release.yml upstream.
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  push:
+    branches: [main]
+    paths: ['patches/**', 'scripts/**', '.github/workflows/build.yml']
+  pull_request:
+    paths: ['patches/**', 'scripts/**', '.github/workflows/build.yml']
+  workflow_dispatch:
+    inputs:
+      llama_ref:
+        description: 'llama.cpp ref: latest (newest bNNNNN tag), master, or any tag, branch or commit'
+        default: 'latest'
+        type: string
+      release:
+        description: 'Publish a GitHub release (main branch only)'
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CMAKE_ARGS: -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON
+  # number of SealKV releases to keep, older ones are deleted
+  KEEP_RELEASES: 10
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.prepare.outputs.sha }}
+      tag: ${{ steps.prepare.outputs.tag }}
+      refreshed: ${{ steps.prepare.outputs.refreshed }}
+      patch_id: ${{ steps.prepare.outputs.patch_id }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      build: ${{ steps.plan.outputs.build }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        id: prepare
+        run: scripts/prepare.sh "${{ inputs.llama_ref || 'latest' }}"
+
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+          PATCH_ID: ${{ steps.prepare.outputs.patch_id }}
+        run: |
+          release_tag="${TAG}-sealkv-${PATCH_ID}"
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+
+          exists=false
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exists=true
+          fi
+
+          build=true
+          release=false
+          on_default=${{ github.ref_name == github.event.repository.default_branch }}
+          case "${{ github.event_name }}" in
+            schedule)
+              # nothing new upstream and no patch change since the last release
+              if [[ "$exists" == true ]]; then
+                build=false
+              else
+                release=true
+              fi
+              ;;
+            push)
+              if [[ "$exists" == false && "$on_default" == true ]]; then
+                release=true
+              fi
+              ;;
+            workflow_dispatch)
+              if [[ "${{ inputs.release }}" == true && "$on_default" == true ]]; then
+                release=true
+              fi
+              ;;
+          esac
+          echo "build=${build}" >> "$GITHUB_OUTPUT"
+          echo "release=${release}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### SealKV on llama.cpp ${TAG}"
+            echo ""
+            echo "- llama.cpp commit: \`${{ steps.prepare.outputs.sha }}\`"
+            echo "- patch needed a 3-way merge: ${{ steps.prepare.outputs.refreshed }}"
+            echo "- release tag: \`${release_tag}\` (exists: ${exists})"
+            echo "- build: ${build}, release: ${release}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the rebased patch
+        if: steps.prepare.outputs.refreshed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: sealkv-refreshed-patch
+          path: llama.cpp/sealkv-refreshed.patch
+
+  # runs the SealKV op tests on the Vulkan backend (Mesa lavapipe) against the CPU backend
+  test:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build glslc libvulkan-dev spirv-headers mesa-vulkan-drivers
+
+      - name: Build
+        working-directory: llama.cpp
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_VULKAN=ON -DLLAMA_BUILD_TESTS=ON -DLLAMA_OPENSSL=OFF
+          cmake --build build --target test-backend-ops -j $(nproc)
+
+      - name: Test
+        working-directory: llama.cpp
+        env:
+          # ggml-vulkan hides CPU-type devices like lavapipe unless they are listed
+          GGML_VK_VISIBLE_DEVICES: '0'
+        run: build/bin/test-backend-ops test -b Vulkan0 -o 'SEAL_KV.*'
+
+  linux-cpu:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: ubuntu-22.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev
+          if [[ "${{ matrix.os }}" == ubuntu-24.04* ]]; then
+            sudo apt-get install -y gcc-14 g++-14
+            echo "CC=gcc-14" >> "$GITHUB_ENV"
+            echo "CXX=g++-14" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        working-directory: llama.cpp
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Pack
+        run: |
+          name=llama-${{ needs.prepare.outputs.tag }}-sealkv-bin-ubuntu-cpu-${{ matrix.arch }}
+          mkdir -p dist
+          cp llama.cpp/LICENSE llama.cpp/build/bin/
+          tar -czf dist/$name.tar.gz --transform "s,^\.,$name," -C llama.cpp/build/bin .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ubuntu-cpu-${{ matrix.arch }}
+          path: dist/*
+
+  linux-vulkan:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: ubuntu-22.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Dependencies
+        run: |
+          if [[ "${{ matrix.os }}" == ubuntu-22.04 ]]; then
+            wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo apt-key add -
+            sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
+            sudo apt-get update -y
+            sudo apt-get install -y build-essential mesa-vulkan-drivers vulkan-sdk libssl-dev
+          else
+            sudo apt-get update -y
+            sudo apt-get install -y gcc-14 g++-14 build-essential glslc libvulkan-dev spirv-headers libssl-dev ninja-build
+            echo "CC=gcc-14" >> "$GITHUB_ENV"
+            echo "CXX=g++-14" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        working-directory: llama.cpp
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_VULKAN=ON \
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Pack
+        run: |
+          name=llama-${{ needs.prepare.outputs.tag }}-sealkv-bin-ubuntu-vulkan-${{ matrix.arch }}
+          mkdir -p dist
+          cp llama.cpp/LICENSE llama.cpp/build/bin/
+          tar -czf dist/$name.tar.gz --transform "s,^\.,$name," -C llama.cpp/build/bin .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ubuntu-vulkan-${{ matrix.arch }}
+          path: dist/*
+
+  linux-cuda:
+    name: linux-cuda (${{ matrix.label }}, ${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # CTK >= 13.5 bundles CCCL >= 3.5, older ones need GGML_CUDA_CCCL_VERSION
+          - arch: x64
+            os: ubuntu-24.04
+            cuda: '12.8.2'
+            label: '12.8'
+            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+          - arch: x64
+            os: ubuntu-24.04
+            cuda: '13.5.0'
+            label: '13.5'
+            defines: ''
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            cuda: '13.5.0'
+            label: '13.5'
+            defines: ''
+    runs-on: ${{ matrix.os }}
+    container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates build-essential cmake ninja-build libssl-dev
+          # GCC 13 does not know the 'sme' march feature of the armv9.2 CPU variant
+          if [[ "${{ matrix.arch }}" == arm64 ]]; then
+            apt-get install -y --no-install-recommends gcc-14 g++-14
+            echo "CC=gcc-14" >> "$GITHUB_ENV"
+            echo "CXX=g++-14" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Build
+        working-directory: llama.cpp
+        # no CMAKE_CUDA_ARCHITECTURES: use the broad default set of ggml-cuda
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            ${{ env.CMAKE_ARGS }} ${{ matrix.defines }}
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Pack
+        run: |
+          major="${{ matrix.label }}"
+          major="${major%%.*}"
+          for lib in libcudart libcublas libcublasLt; do
+            cp -L /usr/local/cuda/lib64/${lib}.so.${major} llama.cpp/build/bin/
+          done
+          name=llama-${{ needs.prepare.outputs.tag }}-sealkv-bin-ubuntu-cuda-${{ matrix.label }}-${{ matrix.arch }}
+          mkdir -p dist
+          cp llama.cpp/LICENSE llama.cpp/build/bin/
+          tar -czf dist/$name.tar.gz --transform "s,^\.,$name," -C llama.cpp/build/bin .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ubuntu-cuda-${{ matrix.label }}-${{ matrix.arch }}
+          path: dist/*
+
+  linux-rocm:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      ROCM_VERSION: '10.0.0'
+      GPU_TARGETS: 'gfx908;gfx90a;gfx942;gfx950;gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1200;gfx1201'
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Check out llama.cpp and apply the patch
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Install ROCm
+        run: |
+          sudo apt-get install -y build-essential cmake
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[libraries,devel]==${ROCM_VERSION}"
+          ROCM_PATH=$(rocm-sdk path --root)
+          echo "ROCM_PATH=$ROCM_PATH" >> "$GITHUB_ENV"
+          echo "HIP_PATH=$ROCM_PATH" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$(rocm-sdk path --cmake)" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$ROCM_PATH/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "$(rocm-sdk path --bin)" >> "$GITHUB_PATH"
+          echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        working-directory: llama.cpp
+        run: |
+          cmake -B build \
+            -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGPU_TARGETS="${GPU_TARGETS}" \
+            -DGGML_HIP=ON \
+            -DHIP_PLATFORM=amd \
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Pack
+        run: |
+          name=llama-${{ needs.prepare.outputs.tag }}-sealkv-bin-ubuntu-rocm-${ROCM_VERSION%.*}-x64
+          mkdir -p dist
+          cp llama.cpp/LICENSE llama.cpp/build/bin/
+          tar -czf dist/$name.tar.gz --transform "s,^\.,$name," -C llama.cpp/build/bin .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ubuntu-rocm-x64
+          path: dist/*
+
+  linux-sycl:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: fp32
+            fp16: 'OFF'
+          - build: fp16
+            fp16: 'ON'
+    runs-on: ubuntu-24.04
+    env:
+      ONEAPI_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/aef232d2-aac5-4cd6-bceb-911019bbb6a8/intel-deep-learning-essentials-2026.2.0.640_offline.sh
+      ONEAPI_ONEDNN_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/46452a4a-7b7f-49f2-be4c-602a900180bb/intel-onednn-2026.1.0.625_offline.sh
+      LEVEL_ZERO_VERSION: '1.34.0'
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Install oneAPI and Level Zero
+        run: |
+          cd /tmp
+          wget -q "$ONEAPI_DLE_URL" -O dle.sh
+          sudo bash dle.sh -s -a --silent --eula accept
+          wget -q "$ONEAPI_ONEDNN_URL" -O onednn.sh
+          sudo bash onednn.sh -s -a --silent --eula accept
+          wget -q "https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL_ZERO_VERSION}/libze1_${LEVEL_ZERO_VERSION}%2Bu24.04_amd64.deb" -O libze1.deb
+          wget -q "https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL_ZERO_VERSION}/libze-dev_${LEVEL_ZERO_VERSION}%2Bu24.04_amd64.deb" -O libze-dev.deb
+          sudo apt-get install -y ./libze1.deb ./libze-dev.deb libssl-dev ninja-build
+
+      - name: Build
+        working-directory: llama.cpp
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=icx \
+            -DCMAKE_CXX_COMPILER=icpx \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_SYCL=ON \
+            -DGGML_SYCL_F16=${{ matrix.fp16 }} \
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Pack
+        run: |
+          name=llama-${{ needs.prepare.outputs.tag }}-sealkv-bin-ubuntu-sycl-${{ matrix.build }}-x64
+          mkdir -p dist
+          cp llama.cpp/LICENSE llama.cpp/build/bin/
+          tar -czf dist/$name.tar.gz --transform "s,^\.,$name," -C llama.cpp/build/bin .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ubuntu-sycl-${{ matrix.build }}-x64
+          path: dist/*
+
+  linux-openvino:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      OPENVINO_VERSION_MAJOR: '2026.5.1'
+      OPENVINO_VERSION_FULL: '2026.5.1.23908.ab249a03430'
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Install OpenVINO
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev libtbb12 cmake ninja-build ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers intel-opencl-icd
+          mkdir -p openvino
+          curl --no-progress-meter -L "https://storage.openvinotoolkit.org/repositories/openvino/packages/${OPENVINO_VERSION_MAJOR}/linux/openvino_toolkit_ubuntu24_${OPENVINO_VERSION_FULL}_x86_64.tgz" | tar -xz --strip-components=1 -C openvino
+          echo "Y" | sudo -E ./openvino/install_dependencies/install_openvino_dependencies.sh
+
+      - name: Build
+        working-directory: llama.cpp
+        run: |
+          source ../openvino/setupvars.sh
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_OPENVINO=ON \
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Pack
+        run: |
+          dest=llama.cpp/build/bin
+          ov_lib=openvino/runtime/lib/intel64
+          # bundle the OpenVINO runtime and TBB, the $ORIGIN rpath finds them
+          cp -P "$ov_lib"/libopenvino.so* \
+                "$ov_lib"/libopenvino_c.so* \
+                "$ov_lib"/libopenvino_*_plugin.so \
+                "$ov_lib"/libopenvino_intel_npu_compiler*.so \
+                openvino/runtime/3rdparty/tbb/lib/*.so* \
+                "$dest"
+          cp -P /usr/lib/x86_64-linux-gnu/libOpenCL.so.1* "$dest" 2>/dev/null || true
+          cp "$ov_lib"/cache.json "$dest" 2>/dev/null || true
+          cp -r openvino/docs/licensing "$dest"/openvino-licensing
+          cp llama.cpp/LICENSE "$dest"
+          name=llama-${{ needs.prepare.outputs.tag }}-sealkv-bin-ubuntu-openvino-${OPENVINO_VERSION_MAJOR}-x64
+          mkdir -p dist
+          tar -czf dist/$name.tar.gz --transform "s,^\.,$name," -C "$dest" .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ubuntu-openvino-x64
+          path: dist/*
+
+  macos-metal:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Build
+        working-directory: llama.cpp
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DCMAKE_INSTALL_RPATH='@loader_path' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DLLAMA_BUILD_BORINGSSL=ON \
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu)
+
+      - name: Pack
+        run: |
+          name=llama-${{ needs.prepare.outputs.tag }}-sealkv-bin-macos-metal-arm64
+          mkdir -p dist
+          cp llama.cpp/LICENSE llama.cpp/build/bin/
+          tar -czf dist/$name.tar.gz -s ",^\.,$name," -C llama.cpp/build/bin .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-metal-arm64
+          path: dist/*
+
+  # full toolset with the CPU backend; the other windows jobs build only their
+  # backend library, the release job merges each of them with this package
+  windows-cpu:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: windows-2025-vs2026
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        shell: bash
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Install Ninja and LLVM
+        run: |
+          choco install ninja
+          choco install llvm --version=22.1.8
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Build
+        shell: cmd
+        working-directory: llama.cpp
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch == 'x64' && 'x64' || 'amd64_arm64' }}
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -D CMAKE_TOOLCHAIN_FILE=cmake/${{ matrix.arch }}-windows-llvm.cmake ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_CPU_ALL_VARIANTS=${{ matrix.arch == 'x64' && 'ON' || 'OFF' }} ^
+            -DGGML_OPENMP=ON ^
+            -DGGML_OPENMP_FETCH=ON ^
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release
+
+      - name: Pack
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item llama.cpp\LICENSE llama.cpp\build\bin\Release\
+          7z a -snl dist\win-cpu-${{ matrix.arch }}.zip .\llama.cpp\build\bin\Release\*
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-cpu-${{ matrix.arch }}
+          path: dist/*
+
+  windows-vulkan:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            defines: ''
+          - arch: arm64
+            defines: '-G "Ninja Multi-Config" -D CMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake'
+    runs-on: windows-2025
+    env:
+      VULKAN_VERSION: 1.4.357.0
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        shell: bash
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Install Vulkan SDK, Ninja and LLVM
+        run: |
+          curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install ${{ matrix.arch == 'arm64' && 'com.lunarg.vulkan.arm64' || '' }}
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+          choco install ninja
+          choco install llvm --version=22.1.8
+          Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
+
+      - name: Build
+        working-directory: llama.cpp
+        run: |
+          cmake -S . -B build ${{ matrix.defines }} -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_CPU=OFF -DGGML_BACKEND_DL=ON -DLLAMA_BUILD_BORINGSSL=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target ggml-vulkan
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Pack
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          7z a -snl dist\win-vulkan-${{ matrix.arch }}.zip .\llama.cpp\build\bin\Release\ggml-vulkan.dll
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-vulkan-${{ matrix.arch }}
+          path: dist/*
+
+  windows-cuda:
+    name: windows-cuda (${{ matrix.cuda }}, ${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # CTK >= 13.5 bundles CCCL >= 3.5, older ones need GGML_CUDA_CCCL_VERSION
+          - cuda: '12.4'
+            arch: x64
+            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+          - cuda: '13.5'
+            arch: x64
+            defines: ''
+          - cuda: '13.5'
+            arch: arm64
+            defines: '-DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-msvc-cuda.cmake'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        shell: bash
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Install CUDA toolkit
+        uses: ./llama.cpp/.github/actions/windows-setup-cuda
+        with:
+          cuda_version: ${{ matrix.cuda }}
+          cuda_arch: ${{ matrix.arch }}
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Build
+        shell: cmd
+        working-directory: llama.cpp
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch == 'x64' && 'x64' || 'amd64_arm64' }}
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=OFF ^
+            -DGGML_CUDA=ON ^
+            -DLLAMA_BUILD_BORINGSSL=ON ${{ matrix.defines }}
+          if errorlevel 1 exit /b 1
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release -j %NINJA_JOBS% --target ggml-cuda
+
+      - name: Pack
+        run: |
+          $dst = '.\pack'
+          New-Item -ItemType Directory -Force $dst, dist | Out-Null
+          Copy-Item .\llama.cpp\build\bin\Release\ggml-cuda.dll $dst
+          $dirs = if ('${{ matrix.arch }}' -eq 'x64') { @('bin', 'lib', 'bin\x64') } else { @('bin\arm64') }
+          foreach ($d in $dirs) {
+            robocopy "${env:CUDA_PATH}\$d" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll | Out-Null
+          }
+          7z a -snl dist\win-cuda-${{ matrix.cuda }}-${{ matrix.arch }}.zip "$dst\*"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-cuda-${{ matrix.cuda }}-${{ matrix.arch }}
+          path: dist/*
+
+  windows-sycl:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    env:
+      WINDOWS_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe
+      WINDOWS_ONEDNN_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/8f905666-c85c-43fb-9bd0-2618c7ecd33b/intel-onednn-2026.1.0.622_offline.exe
+      WINDOWS_DPCPP_MKL: intel.oneapi.win.cpp-dpcpp-common:intel.oneapi.win.mkl.devel:intel.oneapi.win.tbb.devel
+      WINDOWS_DNNL: intel.oneapi.win.dnnl
+      LEVEL_ZERO_SDK_URL: https://github.com/oneapi-src/level-zero/releases/download/v1.34.0/level-zero-win-sdk-1.34.0.zip
+      ONEAPI_ROOT: 'C:/Program Files (x86)/Intel/oneAPI'
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Install oneAPI
+        run: |
+          llama.cpp/scripts/install-oneapi.bat $WINDOWS_DLE_URL $WINDOWS_DPCPP_MKL
+          llama.cpp/scripts/install-oneapi.bat $WINDOWS_ONEDNN_URL $WINDOWS_DNNL
+
+      - name: Install Level Zero SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "${{ env.LEVEL_ZERO_SDK_URL }}" -OutFile "level-zero-win-sdk.zip"
+          Expand-Archive -Path "level-zero-win-sdk.zip" -DestinationPath "C:/level-zero-sdk" -Force
+          "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build
+        shell: cmd
+        working-directory: llama.cpp
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          cmake -G "Ninja" -B build ^
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_CPU=OFF -DGGML_SYCL=ON ^
+            -DLLAMA_BUILD_BORINGSSL=ON
+          if errorlevel 1 exit /b 1
+          cmake --build build --target ggml-sycl -j %NUMBER_OF_PROCESSORS%
+
+      - name: Pack
+        run: |
+          dst=pack
+          mkdir -p $dst dist
+          cp llama.cpp/build/bin/ggml-sycl.dll $dst
+          # oneAPI runtime, same list as the llama.cpp release
+          for f in \
+            mkl/latest/bin/mkl_sycl_blas.6.dll \
+            mkl/latest/bin/mkl_core.3.dll \
+            mkl/latest/bin/mkl_def.3.dll \
+            mkl/latest/bin/mkl_avx2.3.dll \
+            mkl/latest/bin/mkl_tbb_thread.3.dll \
+            mkl/latest/bin/mkl_intel_thread.3.dll \
+            mkl/latest/bin/libimalloc.dll \
+            compiler/latest/bin/ur_adapter_level_zero.dll \
+            compiler/latest/bin/ur_adapter_level_zero_v2.dll \
+            compiler/latest/bin/ur_loader_shared.dll \
+            compiler/latest/bin/ur_win_proxy_loader.dll \
+            compiler/latest/bin/sycl9.dll \
+            compiler/latest/bin/svml_dispmd.dll \
+            compiler/latest/bin/libmmd.dll \
+            compiler/latest/bin/libiomp5md.dll \
+            compiler/latest/bin/sycl-ls.exe \
+            dnnl/latest/bin/dnnl.dll \
+            tbb/latest/bin/tbb12.dll \
+            tcm/latest/bin/tcm.dll \
+            tcm/latest/bin/libhwloc-15.dll \
+            umf/latest/bin/umf.dll; do
+            cp "${ONEAPI_ROOT}/$f" $dst
+          done
+          ze=$(find "${ONEAPI_ROOT}" "$LEVEL_ZERO_V1_SDK_PATH" -iname ze_loader.dll -print -quit 2>/dev/null || true)
+          [[ -n "$ze" ]] && cp "$ze" $dst
+          7z a -snl dist/win-sycl-x64.zip ./$dst/*
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-sycl-x64
+          path: dist/*
+
+  windows-hip:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: windows-2022
+    env:
+      ROCM_VERSION: '10.0.0'
+      GPU_TARGETS: 'gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        shell: bash
+        run: scripts/prepare.sh "${{ needs.prepare.outputs.sha }}"
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Install ROCm
+        uses: ./llama.cpp/.github/actions/windows-setup-rocm
+        with:
+          version: ${{ env.ROCM_VERSION }}
+
+      - name: ROCm environment
+        run: |
+          $ErrorActionPreference = "Stop"
+          & C:\TheRock\build\.venv\Scripts\Activate.ps1
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { throw "rocm-sdk init failed" }
+          $rocmPath = (rocm-sdk path --root).Trim()
+          echo "HIP_PATH=$rocmPath" >> $env:GITHUB_ENV
+          echo "CMAKE_PREFIX_PATH=$((rocm-sdk path --cmake).Trim())" >> $env:GITHUB_ENV
+          echo "HIP_DEVICE_LIB_PATH=$rocmPath\lib\llvm\amdgcn\bitcode" >> $env:GITHUB_ENV
+          echo "HIP_PLATFORM=amd" >> $env:GITHUB_ENV
+          echo "LLVM_PATH=$rocmPath\lib\llvm" >> $env:GITHUB_ENV
+          echo "$((rocm-sdk path --bin).Trim())" >> $env:GITHUB_PATH
+          echo "C:\TheRock\build\.venv\Scripts" >> $env:GITHUB_PATH
+
+      - name: Build
+        working-directory: llama.cpp
+        run: |
+          cmake -S . -B build `
+            -G "Ninja Multi-Config" `
+            -DCMAKE_PREFIX_PATH="${env:HIP_PATH}" `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_CPU=OFF `
+            -DGGML_HIP=ON `
+            -DCMAKE_C_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
+            -DCMAKE_CXX_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang++.exe" `
+            -DCMAKE_C_FLAGS="-Wno-error=incompatible-pointer-types" `
+            -DCMAKE_HIP_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
+            -DHIP_PATH="${env:HIP_PATH}" `
+            -DAMDGPU_TARGETS="${env:GPU_TARGETS}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel ${env:NUMBER_OF_PROCESSORS} --target ggml-hip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Pack
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dst = '.\pack'
+          New-Item -ItemType Directory -Force $dst, dist | Out-Null
+          Copy-Item .\llama.cpp\build\bin\Release\ggml-hip.dll $dst
+          # ship the HIP runtime next to ggml-hip.dll, the copy in System32 from the driver can mismatch
+          $binPath = (rocm-sdk path --bin).Trim()
+          foreach ($f in @("amdhip64_7.dll", "rocm_kpack.dll", "amd_comgr.dll")) {
+            Copy-Item (Join-Path $binPath $f) $dst
+          }
+          $short = ($env:ROCM_VERSION.Split('.')[0..1] -join '.')
+          7z a -snl "dist\win-rocm-$short-x64.zip" "$dst\*"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-rocm-x64
+          path: dist/*
+
+  release:
+    needs: [prepare, test, linux-cpu, linux-vulkan, linux-cuda, linux-rocm, linux-sycl, linux-openvino, macos-metal, windows-cpu, windows-vulkan, windows-cuda, windows-sycl, windows-hip]
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifact
+          merge-multiple: true
+
+      - name: Merge Windows packages
+        run: |
+          mkdir -p release
+          # every windows package gets the full toolset from the CPU package
+          for arch in x64 arm64; do
+            cpu_zip="artifact/win-cpu-${arch}.zip"
+            for zip in artifact/win-*-${arch}.zip; do
+              [[ "$zip" == "$cpu_zip" ]] && continue
+              backend="$(basename "$zip" .zip)"
+              backend="${backend#win-}"
+              dir="$(mktemp -d)"
+              unzip -q "$cpu_zip" -d "$dir"
+              unzip -q -o "$zip" -d "$dir"
+              (cd "$dir" && zip -q -r -y "$OLDPWD/release/llama-${TAG}-sealkv-bin-win-${backend}.zip" .)
+              rm -rf "$dir"
+            done
+            mv "$cpu_zip" "release/llama-${TAG}-sealkv-bin-win-cpu-${arch}.zip"
+          done
+          mv artifact/*.tar.gz release/
+          ls -la release
+
+      - name: Write release notes
+        run: |
+          base="$(cat patches/BASE)"
+          {
+            echo "SealKV patch on llama.cpp [${TAG}](https://github.com/ggml-org/llama.cpp/releases/tag/${TAG}) (commit ggml-org/llama.cpp@${{ needs.prepare.outputs.sha }}), built from ${GITHUB_SHA::7} of this repository."
+            echo ""
+            if [[ "${{ needs.prepare.outputs.refreshed }}" == true ]]; then
+              echo "The patch was last rebased on ggml-org/llama.cpp@${base} and needed a 3-way merge for this build."
+              echo ""
+            fi
+            echo "Enable SealKV with \`LLAMA_SEAL_KV=4:4\`, \`4:2\` or \`2:2\`. See the README for the supported models and options."
+            echo ""
+            echo "| Package | Backend |"
+            echo "| --- | --- |"
+            echo "| \`macos-metal-arm64\` | Metal (Apple silicon) |"
+            echo "| \`ubuntu-cpu-*\`, \`win-cpu-*\` | CPU |"
+            echo "| \`ubuntu-vulkan-*\`, \`win-vulkan-*\` | Vulkan (AMD, Intel, NVIDIA and other GPUs) |"
+            echo "| \`ubuntu-cuda-*\`, \`win-cuda-*\` | NVIDIA CUDA, runtime libraries included |"
+            echo "| \`ubuntu-rocm-*\`, \`win-rocm-*\` | AMD ROCm/HIP |"
+            echo "| \`ubuntu-sycl-*\`, \`win-sycl-*\` | Intel GPUs (oneAPI SYCL) |"
+            echo "| \`ubuntu-openvino-*\` | Intel CPU, GPU and NPU (OpenVINO) |"
+            echo ""
+            echo "SealKV kernels exist for CPU, CUDA, Vulkan and Metal. On ROCm, SYCL and OpenVINO the SealKV ops run on the CPU backend."
+          } > notes.md
+
+      - name: Create release
+        run: |
+          gh release delete "$RELEASE_TAG" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "$RELEASE_TAG" release/* \
+            --target "$GITHUB_SHA" \
+            --title "SealKV ${TAG}" \
+            --notes-file notes.md
+
+      - name: Delete old releases
+        run: |
+          gh release list --limit 200 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | test("-sealkv-"))] | sort_by(.createdAt) | reverse | .[(env.KEEP_RELEASES | tonumber):] | .[].tagName' |
+          while read -r tag; do
+            echo "deleting $tag"
+            gh release delete "$tag" --cleanup-tag --yes
+          done
+
+  # commit the 3-way merged patch once everything built, so the next run applies cleanly
+  update-patch:
+    needs: [prepare, release]
+    if: always() && needs.prepare.outputs.refreshed == 'true' && needs.release.result == 'success' && (inputs.llama_ref || 'latest') == 'latest'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: sealkv-refreshed-patch
+
+      - name: Commit the rebased patch
+        run: |
+          mv sealkv-refreshed.patch patches/sealkv.patch
+          echo "${{ needs.prepare.outputs.sha }}" > patches/BASE
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add patches
+          git commit -m "patches : rebase sealkv.patch on llama.cpp ${{ needs.prepare.outputs.tag }}"
+          git push

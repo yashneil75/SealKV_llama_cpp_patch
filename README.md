@@ -1,103 +1,97 @@
-# llama.cpp
+# SealKV for llama.cpp
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+SealKV is an experimental compressed KV cache for [llama.cpp](https://github.com/ggml-org/llama.cpp), based on the [SealKV paper](https://arxiv.org/abs/2612.02036). This repository holds only the patch and the tooling around it. CI takes the newest llama.cpp build, applies the patch and publishes binaries for every major backend.
 
-<div align="center">
+## Download
 
-<b>LLM inference in C/C++</b>
+Get a package from the [releases page](../../releases). Each release is named after the llama.cpp build it is based on, for example `b13209-sealkv-18e06370` (the last part identifies the patch).
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+| Package | Backend | SealKV kernels |
+| --- | --- | --- |
+| `macos-metal-arm64` | Metal, Apple silicon | Metal |
+| `ubuntu-cpu-{x64,arm64}`, `win-cpu-{x64,arm64}` | CPU | CPU |
+| `ubuntu-vulkan-{x64,arm64}`, `win-vulkan-{x64,arm64}` | Vulkan: AMD, Intel, NVIDIA and other GPUs | Vulkan |
+| `ubuntu-cuda-{12.8,13.5}-*`, `win-cuda-{12.4,13.5}-*` | NVIDIA CUDA, runtime libraries included | CUDA |
+| `ubuntu-rocm-10.0-x64`, `win-rocm-10.0-x64` | AMD ROCm/HIP | CPU fallback |
+| `ubuntu-sycl-{fp32,fp16}-x64`, `win-sycl-x64` | Intel GPUs, oneAPI SYCL | CPU fallback |
+| `ubuntu-openvino-*-x64` | Intel CPU, GPU and NPU, OpenVINO | CPU fallback |
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+On ROCm, SYCL and OpenVINO the model runs on the GPU but the SealKV ops run on the CPU backend, which is slow. For SealKV on AMD or Intel GPUs, use the Vulkan package.
 
-</div>
+## Usage
 
-## Description
-
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
-
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
-
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
-
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
-```
-
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
-
-Once installed:
+SealKV is off unless `LLAMA_SEAL_KV` is set. The value selects the K and V payload widths in bits: `4:4`, `4:2` or `2:2`. `0` or unset selects the regular cache.
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+LLAMA_SEAL_KV=4:2 ./llama-cli -m model.gguf -ngl 99 -c 8192 -ub 128 --no-context-shift
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+In PowerShell, run `$env:LLAMA_SEAL_KV = '4:2'` before the executable.
 
-## Documentation
+Limits of the current version:
 
-#### Tools
+- Causal Llama and Qwen3 models with 64- or 128-channel K and V heads.
+- One sequence (ID 0) with contiguous positions, default `-ctk f16 -ctv f16`.
+- The microbatch is capped at 256 tokens.
+- No context shifting, sequence sharing or batched serving.
+- State restore needs the same model, SealKV mode, context size and microbatch size.
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+The patch adds `docs/backend/SealKV.md` to llama.cpp with details on the codec, kernels and benchmarks.
 
-#### Development
+## Repository layout
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+| Path | Purpose |
+| --- | --- |
+| `patches/sealkv.patch` | The SealKV change, as a diff against llama.cpp |
+| `patches/BASE` | llama.cpp commit the patch was last rebased on |
+| `scripts/prepare.sh` | Check out llama.cpp and apply the patch |
+| `scripts/build.sh` | Build one backend on this machine |
+| `scripts/refresh-patch.sh` | Write the patch back from a modified llama.cpp checkout |
+| `.github/workflows/build.yml` | CI: apply, test, build all backends, release |
 
-## Contributing
+## Build locally
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+```sh
+scripts/prepare.sh                # newest llama.cpp build tag, into ./llama.cpp
+scripts/build.sh vulkan           # or cpu, cuda, metal, sycl, hip, openvino
+LLAMA_SEAL_KV=4:2 llama.cpp/build-vulkan/bin/llama-cli -m model.gguf -ngl 99
+```
 
-## Acknowledgements
+`scripts/prepare.sh master` uses the tip of master. Any upstream tag, branch or commit also works. Extra arguments to `scripts/build.sh` go to CMake.
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+Run the SealKV op tests against the CPU reference on a GPU backend:
+
+```sh
+scripts/build.sh vulkan -DLLAMA_BUILD_TESTS=ON
+llama.cpp/build-vulkan/bin/test-backend-ops test -b Vulkan0 -o 'SEAL_KV.*'
+```
+
+## CI
+
+`.github/workflows/build.yml` runs daily, on pushes and pull requests that change the patch, scripts or workflow, and on manual runs. A manual run can target any llama.cpp ref.
+
+1. `prepare` resolves the newest llama.cpp build tag (`bNNNNN`) and applies the patch. A daily run stops here when a release for this llama.cpp build and patch already exists.
+2. `test` runs the SealKV op tests on Vulkan (Mesa lavapipe) against the CPU backend.
+3. The build jobs produce the packages in the table above. Windows backend jobs build only the backend library. The `release` job merges each with the full Windows CPU toolset.
+4. `release` publishes a GitHub release and deletes all but the newest 10 SealKV releases.
+
+When the patch does not apply cleanly, `prepare.sh` tries a 3-way merge. If that succeeds and every build passes, the `update-patch` job commits the rebased patch to `main`, so the next run applies cleanly.
+
+Toolkit versions (CUDA, Vulkan SDK, ROCm, oneAPI, OpenVINO) follow `.github/workflows/release.yml` in llama.cpp. Update them here when upstream changes them.
+
+## Rebase the patch by hand
+
+When the 3-way merge fails, the CI run stops in `prepare` and lists the files with conflicts. To fix it:
+
+```sh
+scripts/prepare.sh latest         # leaves conflict markers in llama.cpp/
+# resolve the conflicts in llama.cpp/, then build and test
+scripts/refresh-patch.sh          # writes patches/sealkv.patch and patches/BASE
+git commit -am "patches : rebase sealkv.patch on llama.cpp bNNNNN"
+```
+
+To change SealKV itself, run `scripts/prepare.sh`, edit the files in `llama.cpp/`, and run `scripts/refresh-patch.sh`.
+
+## License
+
+MIT, like llama.cpp. See [LICENSE](LICENSE).
