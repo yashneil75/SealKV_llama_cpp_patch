@@ -130,14 +130,24 @@ jobs:
         working-directory: llama.cpp
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_VULKAN=ON -DLLAMA_BUILD_TESTS=ON -DLLAMA_OPENSSL=OFF
-          cmake --build build --target test-backend-ops -j $(nproc)
+          cmake --build build --target test-backend-ops test-llama-archs -j $(nproc)
 
-      - name: Test
+      - name: Test the SealKV ops
         working-directory: llama.cpp
         env:
           # ggml-vulkan hides CPU-type devices like lavapipe unless they are listed
           GGML_VK_VISIBLE_DEVICES: '0'
         run: build/bin/test-backend-ops test -b Vulkan0 -o 'SEAL_KV.*'
+
+      # random-weight models of every architecture, SealKV logits against the regular cache
+      - name: Test SealKV on every architecture
+        working-directory: llama.cpp
+        env:
+          OMP_WAIT_POLICY: passive
+        run: |
+          for mode in 4:4 4:2 2:2; do
+            build/bin/test-llama-archs --seal-kv "$mode" -b CPU
+          done
 
   linux-cpu:
     needs: prepare
