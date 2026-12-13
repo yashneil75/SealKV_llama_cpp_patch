@@ -711,7 +711,7 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..18067f20298f8f6a91f60abe0d7db008
              return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
 diff --git a/ggml/src/ggml-cuda/seal-kv.cu b/ggml/src/ggml-cuda/seal-kv.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..1695c4600ebfcce736a7f8bdcb5dd93edb985c79
+index 0000000000000000000000000000000000000000..a1e85bb24ade75213a23a88765c7c3e9cfdea657
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/seal-kv.cu
 @@ -0,0 +1,137 @@
@@ -784,7 +784,7 @@ index 0000000000000000000000000000000000000000..1695c4600ebfcce736a7f8bdcb5dd93e
 +    const dim3 grid(unsigned(positions->ne[0]), p.heads, unsigned(dst->ne[1]));
 +    const auto * pos = static_cast<const int *>(positions->data);
 +    auto * cache = static_cast<unsigned *>(dst->data);
-+    const bool wide = seal_kv_gpu::padded_dim(p.dim) > 128;
++    const bool wide = ggml_seal_kv_padded_dim(int32_t(p.dim)) > 128;
 +    if (ggml_get_op_params_i32(dst, 3) == 4) {
 +        auto kernel = wide ? encode_kernel<4, 256> : encode_kernel<4, 128>;
 +        kernel<<<grid, seal_kv_gpu::threads, 0, ctx.stream()>>>(p, pos, cache);
@@ -833,7 +833,7 @@ index 0000000000000000000000000000000000000000..1695c4600ebfcce736a7f8bdcb5dd93e
 +        plan.count, plan.chunk, dim, ggml_get_op_params_f32(dst, 5),
 +        alibi.m0, alibi.m1, alibi.heads_log2, ggml_get_op_params_f32(dst, 9),
 +        (max_bias > 0.0f ? 1u : 0u) | (dst->src[4] ? 2u : 0u)};
-+    const unsigned padded = seal_kv_gpu::padded_dim(dim);
++    const unsigned padded = unsigned(ggml_seal_kv_padded_dim(int32_t(dim)));
 +    const unsigned rows = tokens*p.q_heads;
 +    ggml_cuda_pool_alloc<float> split(ctx.pool());
 +    if (plan.count > 1) {
