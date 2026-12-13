@@ -28,12 +28,29 @@ LLAMA_SEAL_KV=4:2 ./llama-cli -m model.gguf -ngl 99 -c 8192 -ub 128 --no-context
 
 In PowerShell, run `$env:LLAMA_SEAL_KV = '4:2'` before the executable.
 
-Limits of the current version:
+### Supported models
 
-- Causal Llama and Qwen3 models with 64- or 128-channel K and V heads.
-- One sequence (ID 0) with contiguous positions, default `-ctk f16 -ctv f16`.
+SealKV works with 126 llama.cpp architectures. Every one of them passes `test-llama-archs --seal-kv` on CPU in all three modes: a random-weight model of that architecture must give the same logits as the regular cache in the uncompressed region and close logits in the compressed one. CI runs this test on every build.
+
+| Kind | Examples | What SealKV compresses |
+| --- | --- | --- |
+| Dense and MoE transformers | Llama, Qwen 2/3, MiniCPM, MiniCPM5, Mistral 3, Phi 2/3, Falcon, GLM-4, Granite, OLMo, StarCoder, ... | every layer |
+| ALiBi, soft-capping, attention sinks | BLOOM, MPT, Jais, Baichuan, Refact, Grok | every layer |
+| Sliding-window attention | Gemma 2/3/3n/4, gpt-oss, Cohere2, Llama 4, OLMo2, EXAONE 4, ... | the full-attention layers |
+| Hybrid recurrent | Qwen3.5, Qwen3-Next, Qwen4EXP, Jamba, Falcon-H1, Granite 4, Nemotron-H, LFM2, ... | the attention layers |
+| Multi-head latent attention (MLA) | DeepSeek V2/V3, Kimi K2, Mistral 4 | the latent row |
+| Vision models with M-RoPE | Qwen2-VL, Qwen3-VL, Hunyuan-VL, PaddleOCR, CogVLM | every layer, images included |
+
+The full list is the `llama_seal_kv_arch_supported()` switch in the patch; any other architecture fails with an error when the context is created. Not supported: sparse attention (DeepSeek 3.2, MiniMax-M3, Qwen4EXP beyond its QSA budget), K and V heads of different sizes (MiniCPM3), heads above 256 channels, hybrid models with sliding windows, encoder-decoder and embedding models.
+
+Only the CPU and Vulkan kernels run in this repository's tests. CUDA and Metal share their code with Vulkan but are only compiled by CI, so check output quality on those backends before relying on them.
+
+### Limits
+
+- Attention heads of 64 to 256 channels in steps of 16, the same size for K and V (MLA excepted).
+- One sequence (ID 0), positions appended in order, default `-ctk f16 -ctv f16`.
 - The microbatch is capped at 256 tokens.
-- No context shifting, sequence sharing or batched serving.
+- No context shifting, sequence sharing or batched serving. A sequence can only be rolled back within the last 240 or so tokens.
 - State restore needs the same model, SealKV mode, context size and microbatch size.
 
 The patch adds `docs/backend/SealKV.md` to llama.cpp with details on the codec, kernels and benchmarks.
@@ -64,6 +81,7 @@ Run the SealKV op tests against the CPU reference on a GPU backend:
 ```sh
 scripts/build.sh vulkan -DLLAMA_BUILD_TESTS=ON
 llama.cpp/build-vulkan/bin/test-backend-ops test -b Vulkan0 -o 'SEAL_KV.*'
+llama.cpp/build-vulkan/bin/test-llama-archs --seal-kv 4:2 -b Vulkan0
 ```
 
 ## CI
@@ -71,7 +89,7 @@ llama.cpp/build-vulkan/bin/test-backend-ops test -b Vulkan0 -o 'SEAL_KV.*'
 `.github/workflows/build.yml` runs daily, on pushes and pull requests that change the patch, scripts or workflow, and on manual runs. A manual run can target any llama.cpp ref.
 
 1. `prepare` resolves the newest llama.cpp build tag (`bNNNNN`) and applies the patch. A daily run stops here when a release for this llama.cpp build and patch already exists.
-2. `test` runs the SealKV op tests on Vulkan (Mesa lavapipe) against the CPU backend.
+2. `test` runs the SealKV op tests on Vulkan (Mesa lavapipe) against the CPU backend, and `test-llama-archs --seal-kv` for every architecture in all three modes on CPU.
 3. The build jobs produce the packages in the table above. Windows backend jobs build only the backend library. The `release` job merges each with the full Windows CPU toolset.
 4. `release` publishes a GitHub release and deletes all but the newest 10 SealKV releases.
 
