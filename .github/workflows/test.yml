@@ -1,0 +1,40 @@
+name: Test
+
+# SealKV correctness on real GPU backends: the op tests against the CPU and
+# every architecture with random weights, SealKV against the regular cache.
+# GitHub-hosted runners have no NVIDIA or AMD GPU; run scripts/test.sh cuda
+# (or hip) on such a machine to check those backends.
+
+on:
+  push:
+    branches-ignore: [main]
+    paths: ['patches/**', 'scripts/**', '.github/workflows/test.yml']
+  pull_request:
+    paths: ['patches/**', 'scripts/**', '.github/workflows/test.yml']
+  workflow_dispatch:
+    inputs:
+      llama_ref:
+        description: 'llama.cpp ref, default: patches/BASE'
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  metal:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        env:
+          REF: ${{ inputs.llama_ref }}
+        run: scripts/prepare.sh "${REF:-$(cat patches/BASE)}"
+
+      - name: Test
+        run: scripts/test.sh metal
