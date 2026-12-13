@@ -30,18 +30,18 @@ In PowerShell, run `$env:LLAMA_SEAL_KV = '4:2'` before the executable.
 
 ### Supported models
 
-SealKV works with 126 llama.cpp architectures. Every one of them passes `test-llama-archs --seal-kv` on CPU in all three modes: a random-weight model of that architecture must give the same logits as the regular cache in the uncompressed region and close logits in the compressed one. CI runs this test on every build.
+SealKV works with 127 llama.cpp architectures. Every one of them passes `test-llama-archs --seal-kv` on CPU in all three modes: a random-weight model of that architecture must give the same logits as the regular cache in the uncompressed region and close logits in the compressed one. CI runs this test on every build.
 
 | Kind | Examples | What SealKV compresses |
 | --- | --- | --- |
 | Dense and MoE transformers | Llama, Qwen 2/3, MiniCPM, MiniCPM5, Mistral 3, Phi 2/3, Falcon, GLM-4, Granite, OLMo, StarCoder, ... | every layer |
 | ALiBi, soft-capping, attention sinks | BLOOM, MPT, Jais, Baichuan, Refact, Grok | every layer |
 | Sliding-window attention | Gemma 2/3/3n/4, gpt-oss, Cohere2, Llama 4, OLMo2, EXAONE 4, ... | the full-attention layers |
-| Hybrid recurrent | Qwen3.5, Qwen3-Next, Qwen4EXP, Jamba, Falcon-H1, Granite 4, Nemotron-H, LFM2, ... | the attention layers |
+| Hybrid recurrent | Qwen3.5, Qwen3-Next, Qwen4EXP, Jamba, Falcon-H1, Granite 4, Nemotron-H, LFM2, LFM3, ... | the attention layers that are not sliding-window |
 | Multi-head latent attention (MLA) | DeepSeek V2/V3, Kimi K2, Mistral 4 | the latent row |
 | Vision models with M-RoPE | Qwen2-VL, Qwen3-VL, Hunyuan-VL, PaddleOCR, CogVLM | every layer, images included |
 
-The full list is the `llama_seal_kv_arch_supported()` switch in the patch; any other architecture fails with an error when the context is created. Not supported: sparse attention (DeepSeek 3.2, MiniMax-M3, Qwen4EXP beyond its QSA budget), K and V heads of different sizes (MiniCPM3), heads above 256 channels, hybrid models with sliding windows, encoder-decoder and embedding models.
+The full list is the `llama_seal_kv_arch_supported()` switch in the patch; any other architecture fails with an error when the context is created. Not supported: sparse attention (DeepSeek 3.2, MiniMax-M3, Qwen4EXP beyond its QSA budget), K and V heads of different sizes (MiniCPM3), heads above 256 channels, attention with a per-token bias (Inkling2), encoder-decoder and embedding models. An LFM2 file with a sliding window has only window layers, so SealKV runs but compresses nothing there.
 
 Only the CPU and Vulkan kernels run in this repository's tests. CUDA and Metal share their code with Vulkan but are only compiled by CI, so check output quality on those backends before relying on them.
 
