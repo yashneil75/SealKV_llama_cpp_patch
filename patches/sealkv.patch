@@ -1268,10 +1268,10 @@ index 0000000000000000000000000000000000000000..fd52300405f9c0e8e9be5dd50a75604a
 +0.50000000f, 0.43750000f, 0.37500000f, 0.31250000f, 0.21875000f, 0.15625000f, 0.06250000f, 0.00000000f
 diff --git a/ggml/src/ggml-seal-kv-gpu.h b/ggml/src/ggml-seal-kv-gpu.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..bdcd2e4fc0e0dabd6cd39021974db3dbd22a2618
+index 0000000000000000000000000000000000000000..67723a6165a15eb43b93e01989a083441dd97915
 --- /dev/null
 +++ b/ggml/src/ggml-seal-kv-gpu.h
-@@ -0,0 +1,780 @@
+@@ -0,0 +1,781 @@
 +#pragma once
 +
 +struct seal_kv_store_args {
@@ -1315,6 +1315,7 @@ index 0000000000000000000000000000000000000000..bdcd2e4fc0e0dabd6cd39021974db3db
 +#define SEAL_GROUP threadgroup
 +#define SEAL_THREAD thread
 +#define SEAL_CONSTANT constant
++#define SEAL_CONSTEXPR constexpr constant
 +#define SEAL_F2U(x) as_type<uint>(x)
 +#define SEAL_U2F(x) as_type<float>(x)
 +#define SEAL_F16(x) float(half(x))
@@ -1327,6 +1328,7 @@ index 0000000000000000000000000000000000000000..bdcd2e4fc0e0dabd6cd39021974db3db
 +#define SEAL_GROUP
 +#define SEAL_THREAD
 +#define SEAL_CONSTANT __device__ __constant__
++#define SEAL_CONSTEXPR constexpr
 +#define SEAL_F2U(x) __float_as_uint(x)
 +#define SEAL_U2F(x) __uint_as_float(x)
 +#define SEAL_F16(x) __half2float(__float2half_rn(x))
@@ -1343,18 +1345,18 @@ index 0000000000000000000000000000000000000000..bdcd2e4fc0e0dabd6cd39021974db3db
 +#include "ggml-seal-kv-codebook.inc"
 +};
 +
-+constexpr unsigned threads = 128;
-+constexpr unsigned max_dim = GGML_SEAL_KV_MAX_DIM;
-+constexpr unsigned max_slots = max_dim / threads;
++SEAL_CONSTEXPR unsigned threads = 128;
++SEAL_CONSTEXPR unsigned max_dim = GGML_SEAL_KV_MAX_DIM;
++SEAL_CONSTEXPR unsigned max_slots = max_dim / threads;
 +#if defined(__METAL_VERSION__)
-+constexpr unsigned lanes = 32;
++SEAL_CONSTEXPR unsigned lanes = 32;
 +#else
-+constexpr unsigned lanes = ggml_cuda_get_physical_warp_size();
++SEAL_CONSTEXPR unsigned lanes = ggml_cuda_get_physical_warp_size();
 +#endif
-+constexpr unsigned subgroups = threads / lanes;
-+constexpr unsigned prefix = GGML_SEAL_KV_PREFIX;
-+constexpr unsigned lag = GGML_SEAL_KV_LAG;
-+constexpr unsigned block = GGML_SEAL_KV_BLOCK;
++SEAL_CONSTEXPR unsigned subgroups = threads / lanes;
++SEAL_CONSTEXPR unsigned prefix = GGML_SEAL_KV_PREFIX;
++SEAL_CONSTEXPR unsigned lag = GGML_SEAL_KV_LAG;
++SEAL_CONSTEXPR unsigned block = GGML_SEAL_KV_BLOCK;
 +
 +#if !defined(__METAL_VERSION__)
 +SEAL_INLINE float seal_warp_sum(float x) {
@@ -1453,8 +1455,7 @@ index 0000000000000000000000000000000000000000..bdcd2e4fc0e0dabd6cd39021974db3db
 +// MaxDim is the padded head size the instance handles, 128 covers 64 and 128 and 256 covers the rest
 +template<unsigned Bits, unsigned MaxDim>
 +struct encode_work {
-+    static constexpr unsigned states = 1024u >> Bits;
-+    static constexpr unsigned symbols = 32u / Bits;
++    enum : unsigned { states = 1024u >> Bits, symbols = 32u / Bits };
 +    float x[MaxDim];
 +    float tmp[MaxDim];
 +    float costs[2][states];
@@ -1837,8 +1838,8 @@ index 0000000000000000000000000000000000000000..bdcd2e4fc0e0dabd6cd39021974db3db
 +
 +// Attention over one MLA latent head of latent_chunks chunks of 64 channels, the first latent_value_chunks chunks
 +// of every row are also the values. The partial layout matches merge() with dim 64 over rows * latent_value_chunks.
-+constexpr unsigned latent_chunks = 9;
-+constexpr unsigned latent_value_chunks = 8;
++SEAL_CONSTEXPR unsigned latent_chunks = 9;
++SEAL_CONSTEXPR unsigned latent_value_chunks = 8;
 +
 +struct latent_work {
 +    float book[1024];
