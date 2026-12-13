@@ -2553,7 +2553,7 @@ index 466f8cc387648429fafba674223c6c92f9f02e5e..920f2dd5a8e89b6e81ada474188d4695
  
  static struct ggml_tensor * ggml_flash_attn_ext_impl(
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 802516be1d61127aabfe59ec90297d8332861477..00ef966e803c516c653ee452f868416268176f50 100644
+index 802516be1d61127aabfe59ec90297d8332861477..b457d7a514ac03ae1e7e18dd064069302e267316 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -13,6 +13,7 @@
@@ -2564,7 +2564,25 @@ index 802516be1d61127aabfe59ec90297d8332861477..00ef966e803c516c653ee452f8684162
  
  #include <algorithm>
  #include <cinttypes>
-@@ -329,6 +330,36 @@ llama_context::llama_context(
+@@ -110,6 +111,17 @@ static void llama_verify_hadamard_graph(
+     }
+ }
+ 
++// architectures whose attention SealKV implements, the generic limits are checked in the constructor
++static bool llama_seal_kv_arch_supported(llm_arch arch) {
++    switch (arch) {
++        case LLM_ARCH_LLAMA:
++        case LLM_ARCH_QWEN3:
++            return true;
++        default:
++            return false;
++    }
++}
++
+ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
+     switch (ctx_type) {
+         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
+@@ -329,6 +341,37 @@ llama_context::llama_context(
      cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
  
      cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
@@ -2580,12 +2598,13 @@ index 802516be1d61127aabfe59ec90297d8332861477..00ef966e803c516c653ee452f8684162
 +        }
 +    }
 +    if (cparams.seal_kv) {
-+        if ((model.arch != LLM_ARCH_LLAMA && model.arch != LLM_ARCH_QWEN3) || hparams.is_swa_any() ||
++        if (!llama_seal_kv_arch_supported(model.arch) || hparams.is_swa_any() ||
 +                !cparams.causal_attn || hparams.n_pos_per_embd() != 1 || hparams.use_alibi ||
 +                hparams.attn_soft_cap || cparams.n_seq_max != 1 || params.ctx_other ||
 +                params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
 +                params.type_k != GGML_TYPE_F16 || params.type_v != GGML_TYPE_F16) {
-+            throw std::runtime_error("SealKV requires a supported causal Llama or Qwen3 model, one sequence, and default cache types");
++            throw std::runtime_error(std::string("SealKV does not support this model or context: arch ") + llm_arch_name(model.arch) +
++                ", or it needs causal attention, one sequence, and default cache types");
 +        }
 +        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
 +            const uint32_t dim = hparams.n_embd_head_k(il);
@@ -2601,7 +2620,7 @@ index 802516be1d61127aabfe59ec90297d8332861477..00ef966e803c516c653ee452f8684162
  
      cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
      cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
-@@ -1712,6 +1743,10 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
+@@ -1712,6 +1755,10 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
  }
  
  void llama_context::set_causal_attn(bool value) {
@@ -2612,7 +2631,7 @@ index 802516be1d61127aabfe59ec90297d8332861477..00ef966e803c516c653ee452f8684162
      LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
  
      // no scheduler reserve needed because graph shapes must not depend on causal_attn, a flip only rebuilds the graph
-@@ -1908,6 +1943,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1908,6 +1955,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
  }
  
  int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -2623,7 +2642,7 @@ index 802516be1d61127aabfe59ec90297d8332861477..00ef966e803c516c653ee452f8684162
      if (batch_inp.tokens.empty()) {
          LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
          return -1;
-@@ -4255,6 +4294,10 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
+@@ -4255,6 +4306,10 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
  }
  
  void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
@@ -3346,3 +3365,212 @@ index 2e2e17d15e3a7e3cc92c8d0cb2b65dec952010aa..82ffca8aea75a3c1df90a071d1c1eefa
      std::default_random_engine rng(0);
  
      // unary ops
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index be2103bf014ca656cb593a14c8f83bcf7f9b3a36..059971f56ebffcfc04f46f2b9170bdb1e24dae8a 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -7,6 +7,7 @@
+ #include "llama.h"
+ #include "llama-cpp.h"
+ #include "../src/llama-ext.h"
++#include "../ggml/src/ggml-seal-kv.h"
+ 
+ #include <algorithm>
+ #include <cinttypes>
+@@ -190,6 +191,7 @@ static void usage(char ** argv) {
+     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
+     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
+     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
++    LOG("  --seal-kv <4:4|4:2|2:2>  Compare SealKV against the regular cache (CPU, or the device of -b)\n");
+     LOG("  -h, --help               Show this help message\n\n");
+     LOG("Examples:\n");
+     LOG("  %s\n", argv[0]);
+@@ -2022,6 +2024,156 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
+     return n_failed == 0 ? 0 : 1;
+ }
+ 
++// prefill tokens [0, n_prefill) in one batch, then decode the rest one token at a time; returns the logits of every position
++static std::vector<float> get_logits_prefill_decode(llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, uint32_t n_prefill) {
++    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
++    std::vector<float> ret;
++    ret.reserve(tokens.size()*n_vocab);
++    {
++        common_batch batch(lctx);
++        for (uint32_t pos = 0; pos < n_prefill; pos++) {
++            batch.add(tokens[pos], pos, 0, true);
++        }
++        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
++            throw std::runtime_error("failed to decode the prefill");
++        }
++        for (uint32_t i = 0; i < n_prefill; i++) {
++            const float * logits_ith = llama_get_logits_ith(lctx, i);
++            ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
++        }
++    }
++    for (uint32_t pos = n_prefill; pos < tokens.size(); pos++) {
++        common_batch batch(lctx);
++        batch.add(tokens[pos], pos, 0, true);
++        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
++            throw std::runtime_error("failed to decode a token");
++        }
++        const float * logits = llama_get_logits_ith(lctx, 0);
++        ret.insert(ret.end(), logits, logits + n_vocab);
++    }
++    return ret;
++}
++
++static void set_seal_kv_env(const char * value) {
++#ifdef _WIN32
++    _putenv_s("LLAMA_SEAL_KV", value ? value : "");
++#else
++    if (value) {
++        setenv("LLAMA_SEAL_KV", value, 1);
++    } else {
++        unsetenv("LLAMA_SEAL_KV");
++    }
++#endif
++}
++
++// compares the logits with SealKV against the regular cache on one device
++// positions before GGML_SEAL_KV_PREFIX + window are stored in BF16 only, later ones read the packed middle
++static int test_seal_kv(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity,
++        const char * target_backend, const std::string & mode) {
++    const uint32_t n_exact   = GGML_SEAL_KV_PREFIX + GGML_SEAL_KV_LAG;
++    const uint32_t n_tokens  = 640;
++    const uint32_t n_prefill = 600;
++
++    if (verbosity < 2) {
++        llama_log_set([](ggml_log_level level, const char * text, void *) {
++            if (level == GGML_LOG_LEVEL_ERROR) {
++                fputs(text, stderr);
++            }
++        }, nullptr);
++    }
++
++    std::vector<ggml_backend_dev_t> devs;
++    if (target_backend != nullptr) {
++        devs.push_back(ggml_backend_dev_by_name(target_backend));
++    }
++    const std::string device = target_backend != nullptr ? target_backend : "CPU";
++    const std::vector<llama_token> tokens = get_tokens(n_tokens, 128, seed);
++
++    LOG("SealKV %s on %s: NMSE of the logits vs. the regular cache\n", mode.c_str(), device.c_str());
++    LOG("%-20s|%-6s|%-12s|%-12s|%-12s|%s\n", "Model arch.", "Config", "BF16 region", "Packed", "Decode", "Status");
++
++    size_t n_ok = 0, n_unsupported = 0, n_failed = 0;
++    for (const llm_arch & arch : llama_arch_all()) {
++        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
++            continue;
++        }
++        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
++            continue;
++        }
++        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
++        if (encode) {
++            continue;
++        }
++        for (bool moe : {false, true}) {
++            if ((moe && !moe_implemented(arch)) || (!moe && moe_mandatory(arch))) {
++                continue;
++            }
++            LOG("%-20s|%-6s|", llama_arch_name(arch), moe ? "MoE" : "Dense");
++            fflush(stdout);
++
++            std::string status;
++            double nmse_exact = NAN, nmse_packed = NAN, nmse_decode = NAN;
++            try {
++                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
++                if (arch == LLM_ARCH_BAILINGMOE3) {
++                    GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
++                }
++                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
++                const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
++
++                llama_context_params ctx_params = llama_context_default_params();
++                ctx_params.n_ctx = n_tokens;
++                ctx_params.n_ubatch = 64;
++                ctx_params.n_threads = 4;
++                ctx_params.n_threads_batch = 4;
++
++                set_seal_kv_env(nullptr);
++                llama_context_ptr ctx_ref(llama_init_from_model(model.get(), ctx_params));
++                if (!ctx_ref) {
++                    throw std::runtime_error("failed to create the reference context");
++                }
++                const std::vector<float> ref = get_logits_prefill_decode(model.get(), ctx_ref.get(), tokens, n_prefill);
++                ctx_ref.reset();
++
++                set_seal_kv_env(mode.c_str());
++                llama_context_ptr ctx_seal;
++                try {
++                    ctx_seal.reset(llama_init_from_model(model.get(), ctx_params));
++                } catch (const std::exception &) {
++                }
++                set_seal_kv_env(nullptr);
++                if (!ctx_seal) {
++                    status = "UNSUPPORTED";
++                } else {
++                    const std::vector<float> seal = get_logits_prefill_decode(model.get(), ctx_seal.get(), tokens, n_prefill);
++                    auto slice = [&](const std::vector<float> & v, uint32_t a, uint32_t b) {
++                        return std::vector<float>(v.begin() + size_t(a)*n_vocab, v.begin() + size_t(b)*n_vocab);
++                    };
++                    nmse_exact  = nmse(slice(ref, 0, n_exact),         slice(seal, 0, n_exact));
++                    nmse_packed = nmse(slice(ref, n_exact, n_prefill), slice(seal, n_exact, n_prefill));
++                    nmse_decode = nmse(slice(ref, n_prefill, n_tokens), slice(seal, n_prefill, n_tokens));
++                    // BF16 storage alone must match closely, the packed middle is lossy
++                    const bool ok = nmse_exact < 1e-3 && std::isfinite(nmse_packed) && nmse_packed < 0.5 && std::isfinite(nmse_decode) && nmse_decode < 0.5;
++                    status = ok ? "OK" : "FAIL";
++                }
++            } catch (const std::exception & err) {
++                set_seal_kv_env(nullptr);
++                status = std::string("ERROR: ") + err.what();
++            }
++            if (status == "OK") {
++                n_ok++;
++            } else if (status == "UNSUPPORTED") {
++                n_unsupported++;
++            } else {
++                n_failed++;
++            }
++            LOG("%-12.2e|%-12.2e|%-12.2e|%s\n", nmse_exact, nmse_packed, nmse_decode, status.c_str());
++        }
++    }
++    LOG("%zu OK, %zu unsupported, %zu failed\n", n_ok, n_unsupported, n_failed);
++    return n_failed == 0 ? 0 : 1;
++}
++
+ static bool add_rpc_devices(const std::string & endpoints) {
+     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+     if (rpc_reg == nullptr) {
+@@ -2061,6 +2213,7 @@ int main(int argc, char ** argv) {
+     std::string out;
+     const char * target_backend = nullptr;
+     bool kv_shift = false;
++    std::string seal_kv;
+ 
+     int verbosity = LOG_LEVEL_ERROR;
+ 
+@@ -2140,6 +2293,13 @@ int main(int argc, char ** argv) {
+             }
+         } else if (strcmp(argv[i], "--kv-shift") == 0) {
+             kv_shift = true;
++        } else if (strcmp(argv[i], "--seal-kv") == 0) {
++            if (i + 1 < argc) {
++                seal_kv = argv[++i];
++            } else {
++                usage(argv);
++                return 1;
++            }
+         } else {
+             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
+             usage(argv);
+@@ -2161,6 +2321,9 @@ int main(int argc, char ** argv) {
+         if (kv_shift) {
+             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+         }
++        if (!seal_kv.empty()) {
++            return test_seal_kv(arch_filter, seed, stdev, verbosity, target_backend, seal_kv);
++        }
+         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+     } catch (const std::exception & err) {
+         fprintf(stderr, "encountered runtime error: %s\n", err.what());
