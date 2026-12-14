@@ -1,0 +1,45 @@
+name: Test
+
+# SealKV on GPU backends: the op tests against the CPU and every architecture
+# with random weights, SealKV against the regular cache.
+# GitHub-hosted runners have no NVIDIA or AMD GPU, and the macOS runners have a
+# paravirtual Apple5-class GPU without SIMD-group reductions, which SealKV needs
+# (Apple7, M1 or newer). There the job checks that the Metal library compiles and
+# the backend starts. Run scripts/test.sh metal|cuda|hip on real hardware.
+
+on:
+  push:
+    branches-ignore: [main]
+    paths: ['patches/**', 'scripts/**', '.github/workflows/test.yml']
+  pull_request:
+    paths: ['patches/**', 'scripts/**', '.github/workflows/test.yml']
+  workflow_dispatch:
+    inputs:
+      llama_ref:
+        description: 'llama.cpp ref, default: patches/BASE'
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  metal:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out llama.cpp and apply the patch
+        env:
+          REF: ${{ inputs.llama_ref }}
+        run: scripts/prepare.sh "${REF:-$(cat patches/BASE)}"
+
+      - name: Test
+        timeout-minutes: 120
+        env:
+          SEALKV_ALLOW_UNSUPPORTED: '1'
+        run: scripts/test.sh metal
