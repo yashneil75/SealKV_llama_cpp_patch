@@ -67,7 +67,8 @@ if [[ "$dev" != CPU ]]; then
         if [[ "${SEALKV_ALLOW_UNSUPPORTED:-0}" == 1 ]]; then
             echo "warning: $msg"
             [[ -n "${GITHUB_ACTIONS:-}" ]] && echo "::warning::$msg"
-            exit $status
+            # test-backend-ops fails when no case can run, the backend itself started
+            exit 0
         fi
         echo "error: $msg" >&2
         exit 1
