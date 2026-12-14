@@ -1,9 +1,11 @@
 name: Test
 
-# SealKV correctness on real GPU backends: the op tests against the CPU and
-# every architecture with random weights, SealKV against the regular cache.
-# GitHub-hosted runners have no NVIDIA or AMD GPU; run scripts/test.sh cuda
-# (or hip) on such a machine to check those backends.
+# SealKV on GPU backends: the op tests against the CPU and every architecture
+# with random weights, SealKV against the regular cache.
+# GitHub-hosted runners have no NVIDIA or AMD GPU, and the macOS runners have a
+# paravirtual Apple5-class GPU without SIMD-group reductions, which SealKV needs
+# (Apple7, M1 or newer). There the job checks that the Metal library compiles and
+# the backend starts. Run scripts/test.sh metal|cuda|hip on real hardware.
 
 on:
   push:
@@ -37,4 +39,7 @@ jobs:
         run: scripts/prepare.sh "${REF:-$(cat patches/BASE)}"
 
       - name: Test
+        timeout-minutes: 120
+        env:
+          SEALKV_ALLOW_UNSUPPORTED: '1'
         run: scripts/test.sh metal

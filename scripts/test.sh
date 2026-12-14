@@ -11,7 +11,8 @@
 #   1. the SealKV op tests (STORE, ENCODE, ATTN), backend against the CPU,
 #   2. every architecture with random weights, SealKV against the regular cache
 #      on the same device, for each mode.
-# Exits non-zero when any test fails.
+# Exits non-zero when any test fails, or when the device cannot run SealKV
+# (with SEALKV_ALLOW_UNSUPPORTED=1 that case only prints a warning).
 
 set -euo pipefail
 
@@ -54,7 +55,24 @@ export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-passive}"
 status=0
 if [[ "$dev" != CPU ]]; then
     echo "== SealKV ops on $dev"
-    "$bin/test-backend-ops" test -b "$dev" -o 'SEAL_KV.*' || status=1
+    log="$(mktemp)"
+    "$bin/test-backend-ops" test -b "$dev" -o 'SEAL_KV.*' 2>&1 | tee "$log" || status=1
+    if grep -qE 'failed to (create|initialize|compile)' "$log"; then
+        echo "error: the $dev backend failed to start, see the log above" >&2
+        exit 1
+    fi
+    if ! grep -E '^ +SEAL_KV_' "$log" | grep -qv 'not supported'; then
+        msg="SealKV is not supported on this $dev device, nothing was tested"
+        rm -f "$log"
+        if [[ "${SEALKV_ALLOW_UNSUPPORTED:-0}" == 1 ]]; then
+            echo "warning: $msg"
+            [[ -n "${GITHUB_ACTIONS:-}" ]] && echo "::warning::$msg"
+            exit $status
+        fi
+        echo "error: $msg" >&2
+        exit 1
+    fi
+    rm -f "$log"
 fi
 for mode in $MODES; do
     echo "== SealKV $mode, every architecture on $dev"
